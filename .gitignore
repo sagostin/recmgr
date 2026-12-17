@@ -3,3 +3,6 @@ node_modules/
 frontend/dist/
 backend/server
 .DS_Store
+
+# scripts/screenshots working files
+.screenshots-work/

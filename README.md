@@ -13,6 +13,10 @@ A portal for writing, generating and managing customer phone greetings (auto att
 - **Speech rules.** Writing rules the AI follows and pronunciations swapped in before audio is made, shared or per customer, project or greeting.
 - **Customer sharing.** Expiring links where customers listen, request changes and approve new versions, with no account needed.
 
+![The greeting editor: the script on the left, each block with its recording on the right](docs/screenshots/editor.png)
+
+More screens are in the [tour](docs/tour.md).
+
 Stack: Go (net/http, GORM, Postgres) · Vite + React + TypeScript · ffmpeg · Docker Compose.
 
 ## Run it
@@ -52,6 +56,8 @@ Serve the portal over HTTPS in production (put it behind your TLS proxy): cookie
 - **Split into separate greetings with AI**: when an import holds several greetings (for example day, night and holiday in one file), the AI proposes greeting names, sections, blocks and variables. You review and untick before importing. Lines are never reordered or rewritten, so each recording stays with its line.
 - **Tags** label greetings (`day`, `after-hours`, `holiday`…). Lists can be filtered by tag.
 
+![A project: its greetings, how much is recorded, change requests and share links](docs/screenshots/project.png)
+
 ## Writing with AI
 
 The new-project wizard drafts a set of greetings from a customer's details. Inside the editor, **Draft with AI** can:
@@ -62,6 +68,12 @@ The new-project wizard drafts a set of greetings from a customer's details. Insi
 
 While the model works, an activity panel shows what it is writing.
 
+![The new-project wizard picking which greetings to draft](docs/screenshots/wizard.png)
+
+**Variables stay variables.** The writer is given every `{{variable}}` with its current value (the greeting's own values, then the customer's details) and keeps `{{name}}` in the script. When a value would be read badly under the writing rules, such as a phone number, website, email or hours written for the eye, it proposes a pronunciation for that value instead of writing the value out. Proposals already covered by a pronunciation are left out. Tick the ones to keep, choose the list they go in (customer, project or greeting), and they're saved when you use the draft. The wizard saves them to the customer.
+
+![Fix for speech proposing pronunciations for the phone, website and hours values](docs/screenshots/draft-with-ai.png)
+
 ## Voices and speech rules
 
 **Hear voices** (next to any voice picker) plays the same line in each of a provider's voices so you can compare them, filter by gender, and mark favourites. A sample is made once with the provider, using its credits, then kept for everyone.
@@ -70,16 +82,25 @@ The **Speech rules** page helps the voices read scripts properly:
 
 - **Writing rules** are followed by the AI writer when it drafts, revises or fixes a script for speech. A rule can apply to all voices or to chosen ones.
 - **Pronunciations** swap a word or phrase for how it should be said, just before the text is sent to a voice. Shared entries apply everywhere. A customer, project or greeting can add its own, and for the same word the narrowest one wins. Changing an entry marks the audio it affects as out of date.
+- Pronunciations apply after `{{variables}}` are filled in, so they also fix the values variables bring in. The **Variables** dialog shows how the voice reads any value a pronunciation changes.
+
+![Speech rules: writing rules for the AI writer, then the shared pronunciation list](docs/screenshots/speech-rules.png)
+
+![The Variables dialog showing how the voice reads a website value](docs/screenshots/variables.png)
 
 ## Audio library
 
 The **Library** page keeps hold music, jingles and sound effects to use in any greeting. Each item records its source, licence, credit and links, and the list shows how many have no licence noted: on-hold and IVR music is commercial use, so keep this filled in. An item can be for everyone or for one customer. Adding it to a greeting gives the greeting its own copy, so later edits to the library don't change greetings that already use it.
+
+![The audio library with licence details and where each item is used](docs/screenshots/library.png)
 
 **Find music** opens a search on Pixabay or Freesound in a new tab. Download what you like and drop the files on the Library; the upload fills in that site's licence. These sites don't offer an import for business use (Pixabay has no audio API, and Freesound's API is free only for non-commercial use), so downloading stays a manual step.
 
 ## Timeline
 
 The editor's **Timeline** tab shows the greeting exactly as it exports: every block where it lands, with silence trimming, gaps and pauses applied, a waveform for each recording, and a playhead that follows playback. Blocks with no recording yet are shown with an estimated length.
+
+![The timeline: sections, voice blocks with waveforms, and a music track ducking under the voice](docs/screenshots/timeline.png)
 
 Editors can also edit there:
 
@@ -109,7 +130,11 @@ Customers don't need an account. Share a **project** (its Share button), some **
 - **Only people with these emails** asks visitors for an address on the list (or a whole domain such as `@acme.com`) before showing anything. It isn't verified, so treat it as a light check rather than a login.
 - With **Let them request changes** on, the customer can ask for a change to a greeting, point at the sentence they mean, and suggest new values for details such as hours or phone number. They see their requests and your replies on the same link.
 
+![What the customer sees on a share link](docs/screenshots/share.png)
+
 Requests appear on the **Requests** page (the sidebar shows how many are new) and on the customer and project pages. You can also log a request someone made by phone or email. On a request you can reply (the customer sees replies on their link), apply suggested details to the greeting (the blocks that use them become out of date), open the greeting to make the change, and mark it in progress, done or declined. A customer reply to a closed request opens it again.
+
+![A customer's change request with suggested details and the conversation](docs/screenshots/requests.png)
 
 ### Making the change and getting it approved
 
@@ -135,6 +160,8 @@ Every greeting keeps its past versions, shown on its **History** tab:
 - Each generation records a checkpoint of the script, voice and settings that were sent, and lists the blocks it recorded.
 - Each version shows a line and word diff against the version before it or against the editor now. Changes to name, voice, speed, settings, variables and tags are listed as well.
 - A version can be named, for example "Sent to client". Restoring a version brings back its script only and adds a new version, so the restore can be undone.
+
+![A greeting's history with a word diff against the version before](docs/screenshots/history.png)
 
 In the editor, a bar shows how the script has changed since the last recording. Out-of-date blocks show the words that changed since their recording.
 
@@ -179,6 +206,8 @@ cd frontend && npm install && npm run dev
 
 Tests: `cd backend && go test ./...` · Type check: `cd frontend && npx tsc --noEmit`
 
+Screenshots: the images in `docs/screenshots` come from demo data. To regenerate them, see [Regenerating these screenshots](docs/tour.md#regenerating-these-screenshots).
+
 ### Configuration
 
 The API reads these environment variables. Provider keys are only read on first start, to create provider rows.
@@ -222,7 +251,8 @@ frontend/src
   pages/Requests.tsx         customer requests and reviews
   pages/Share.tsx, Review.tsx  customer-facing share and review pages
   pages/Providers.tsx        endpoint management
-docs/                 design notes
+docs/                 design notes, the tour, and screenshots/
+scripts/screenshots/  demo-data seed and screenshot capture
 ```
 
 ### Notes
