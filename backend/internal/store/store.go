@@ -239,6 +239,8 @@ type GreetingView struct {
 	UpdatedByName string        `json:"updated_by_name"`
 	Sections      []SectionView `json:"sections"`
 	Summary       Summary       `json:"summary"`
+	// SpokenVariables says how the voice reads each variable value that a pronunciation changes.
+	SpokenVariables map[string]string `json:"spoken_variables"`
 }
 
 func (s *Store) getGreeting(ctx context.Context, id string) (*models.Greeting, error) {
@@ -290,7 +292,8 @@ func (s *Store) GreetingView(ctx context.Context, id string) (*GreetingView, err
 		byBlock[t.BlockID] = append(byBlock[t.BlockID], t)
 	}
 	v := &GreetingView{Greeting: *g, Sections: []SectionView{},
-		CreatedByName: nameOf(names, g.CreatedBy), UpdatedByName: nameOf(names, g.UpdatedBy)}
+		CreatedByName: nameOf(names, g.CreatedBy), UpdatedByName: nameOf(names, g.UpdatedBy),
+		SpokenVariables: spokenVariables(g.Variables.V, pr)}
 	if g.CustomerID != nil {
 		var c models.Customer
 		if s.db.WithContext(ctx).Select("name").First(&c, "id = ?", *g.CustomerID).Error == nil {

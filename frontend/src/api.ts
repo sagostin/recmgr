@@ -323,6 +323,8 @@ export type Greeting = {
   voice: string
   settings: Settings
   variables: Record<string, string>
+  // How the voice reads each variable value that a pronunciation changes.
+  spoken_variables?: Record<string, string>
   version: number
   created_by_name: string
   updated_by_name: string
@@ -394,6 +396,9 @@ export type Pronunciation = {
 export type PronScope = { customer_id?: string; project_id?: string; greeting_id?: string }
 
 export type Suggestion = { type: string; title: string; script: string; notes: string }
+// A pronunciation the AI writer proposes for a variable's value: the script keeps {{variable}}.
+export type VariableFix = { variable: string; value: string; word: string; say_as: string }
+export type SuggestResult = { suggestions: Suggestion[]; pronunciations: VariableFix[] }
 
 export type SuggestInput = {
   provider: string
@@ -408,6 +413,8 @@ export type SuggestInput = {
   current_script?: string
   fix_for_speech?: boolean
   tts_provider?: string
+  // Values for {{variables}}; the server adds a greeting's saved ones.
+  variables?: Record<string, string>
 }
 
 export type BlockEdit = {
@@ -625,9 +632,9 @@ async function streamNDJSON<T>(path: string, body: BodyInit, headers: Record<str
 }
 
 // suggestStream drafts greetings, passing the model's thinking and output to onEvent as they arrive.
-async function suggestStream(input: SuggestInput, onEvent?: (e: SuggestEvent) => void): Promise<{ suggestions: Suggestion[] }> {
-  const done = await streamNDJSON<{ suggestions?: Suggestion[] }>('/suggest/stream', JSON.stringify(input), { 'Content-Type': 'application/json' }, onEvent)
-  return { suggestions: done.suggestions ?? [] }
+async function suggestStream(input: SuggestInput, onEvent?: (e: SuggestEvent) => void): Promise<SuggestResult> {
+  const done = await streamNDJSON<Partial<SuggestResult>>('/suggest/stream', JSON.stringify(input), { 'Content-Type': 'application/json' }, onEvent)
+  return { suggestions: done.suggestions ?? [], pronunciations: done.pronunciations ?? [] }
 }
 
 async function blob(method: string, path: string, body?: unknown): Promise<Blob> {

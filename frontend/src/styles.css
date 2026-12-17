@@ -970,3 +970,12 @@ button.share-line:hover { background: var(--accent-soft); }
 .lib-find-row .input.grow { flex: 1 1 240px; width: auto; }
 .lib-find-row .btn.is-disabled { opacity: .5; pointer-events: none; }
 .lib-find-note { margin: 0; }
+
+/* AI-proposed pronunciations for variable values */
+.var-fixes { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 10px 12px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 6px; }
+.var-fixes-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.var-fixes .field-inline { display: flex; align-items: center; gap: 6px; }
+.var-fix { align-items: center; }
+.var-fix > span { flex: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.var-fix .input { flex: 1; min-width: 24ch; }
+.var-spoken { grid-column: 2 / 3; margin-top: -4px; }

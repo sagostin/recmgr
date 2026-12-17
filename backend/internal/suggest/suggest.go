@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"recording-manager/internal/llm"
@@ -51,6 +53,9 @@ type Input struct {
 	FixForSpeech bool `json:"fix_for_speech"`
 	// TTSProvider is the voice provider the script is for; it picks which writing rules apply.
 	TTSProvider string `json:"tts_provider"`
+	// Variables are the values the script's {{variables}} are filled with. They win over
+	// the values the company profile supplies. The server adds a greeting's saved values.
+	Variables map[string]string `json:"variables"`
 
 	// Filled in by the server, not the client.
 	WritingRules   []string      `json:"-"` // instructions for the voice that will read the script
@@ -64,6 +69,21 @@ type Suggestion struct {
 	Notes  string `json:"notes"`
 }
 
+// VariableFix is a pronunciation the AI writer proposes so a variable's value is read
+// properly while the script keeps {{name}}: Word is the text in the value, SayAs how to say it.
+type VariableFix struct {
+	Variable string `json:"variable"`
+	Value    string `json:"value"`
+	Word     string `json:"word"`
+	SayAs    string `json:"say_as"`
+}
+
+// Result is what one drafting call returns.
+type Result struct {
+	Suggestions    []Suggestion  `json:"suggestions"`
+	Pronunciations []VariableFix `json:"pronunciations"`
+}
+
 const system = `You write scripts for business phone-system greetings (auto attendant, IVR, voicemail and on-hold), which an AI text-to-speech voice reads aloud.
 
 Write every script in this markup:
@@ -73,8 +93,9 @@ Write every script in this markup:
 - {{name}} is a variable filled in later. Use {{holiday_name}} and {{reopen_date}} in holiday greetings unless the details are given. Do not invent facts.
 
 Variables:
-- The company's name, phone, email, website, address and business hours are variables. Never write those values out: always write {{company}}, {{phone}}, {{email}}, {{website}}, {{address}} or {{business_hours}}, so they can be changed later without rewriting the script. Their current values are listed with the company only so you know what they say.
+- The company's name, phone, email, website, address and business hours are variables. Never write those values out: always write {{company}}, {{phone}}, {{email}}, {{website}}, {{address}} or {{business_hours}}, so they can be changed later without rewriting the script. The same goes for every other variable listed under <variables>. Their current values are listed only so you know what they say.
 - Phrase the sentence around a variable so it reads naturally whatever its value, for example "Our office hours are {{business_hours}}."
+- The voice reads a variable's value exactly as written, after the pronunciation list is applied to it. Where a value would still be read badly under the writing rules (a phone number, website, email, abbreviation, time or unusual name written for the eye), do not write the value into the script. Instead return a pronunciation for it in "pronunciations": "word" is the exact text from the value (the shortest part that needs fixing, or the whole value), "say_as" is how the voice should say it, following the writing rules. These are applied automatically wherever the value is spoken. Return none for values that already read well or that the pronunciation list already fixes.
 
 Write for the ear:
 - Short, plain sentences in the requested tone. No emoji, markdown, bullets or symbols such as & or %.
@@ -100,20 +121,57 @@ var schema = json.RawMessage(`{
         "required": ["type", "title", "script", "notes"],
         "additionalProperties": false
       }
+    },
+    "pronunciations": {
+      "type": "array",
+      "description": "Fixes for variable values the voice would read badly. Empty when none are needed.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "variable": {"type": "string", "description": "The variable's name, without braces."},
+          "word":     {"type": "string", "description": "The exact text in the variable's value to replace."},
+          "say_as":   {"type": "string", "description": "How the voice should say it."}
+        },
+        "required": ["variable", "word", "say_as"],
+        "additionalProperties": false
+      }
     }
   },
-  "required": ["greetings"],
+  "required": ["greetings", "pronunciations"],
   "additionalProperties": false
 }`)
 
+// Values returns what each {{variable}} is filled with: the company profile's values,
+// then the given variables over them. Empty values are left out.
+func (in Input) Values() map[string]string {
+	pr := in.Profile
+	out := map[string]string{}
+	for k, v := range map[string]string{
+		"company": in.CompanyName, "phone": pr.Phone, "email": pr.Email, "website": pr.Website,
+		"address": pr.Address, "business_hours": pr.BusinessHours, "holiday_name": in.HolidayName,
+	} {
+		if v = strings.TrimSpace(v); v != "" {
+			out[k] = v
+		}
+	}
+	for k, v := range in.Variables {
+		if k, v = strings.TrimSpace(k), strings.TrimSpace(v); k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // Generate drafts greetings. onEvent, if not nil, receives the model's output as it streams.
-func Generate(ctx context.Context, a llm.Adapter, in Input, onEvent func(llm.Event)) ([]Suggestion, error) {
+func Generate(ctx context.Context, a llm.Adapter, in Input, onEvent func(llm.Event)) (Result, error) {
 	if len(in.Types) == 0 {
-		return nil, fmt.Errorf("pick at least one greeting type")
+		return Result{}, fmt.Errorf("pick at least one greeting type")
 	}
 	if in.FixForSpeech && strings.TrimSpace(in.CurrentScript) == "" {
-		return nil, fmt.Errorf("there is no script to fix")
+		return Result{}, fmt.Errorf("there is no script to fix")
 	}
+	values := in.Values()
+	pron := script.NewPronouncer(in.Pronunciations)
 	variants := min(max(in.Variants, 1), 3)
 	if in.FixForSpeech {
 		variants = 1
@@ -138,6 +196,19 @@ func Generate(ctx context.Context, a llm.Adapter, in Input, onEvent func(llm.Eve
 	field("Departments / menu options", pr.Departments)
 	field("Notes", pr.Notes)
 	p.WriteString("</company>\n\n")
+
+	if len(values) > 0 {
+		p.WriteString("<variables>\nWrite these as {{name}} in the script. Each is spoken as its value:\n")
+		for _, k := range slices.Sorted(maps.Keys(values)) {
+			v := values[k]
+			fmt.Fprintf(&p, "{{%s}} = %q", k, v)
+			if said := pron.Apply(v); said != v {
+				fmt.Fprintf(&p, " (the pronunciation list already makes the voice say %q)", said)
+			}
+			p.WriteString("\n")
+		}
+		p.WriteString("</variables>\n\n")
+	}
 
 	tone := pr.Tone
 	if tone == "" {
@@ -182,7 +253,8 @@ func Generate(ctx context.Context, a llm.Adapter, in Input, onEvent func(llm.Eve
 		fmt.Fprintf(&p, "\nThis is the current script:\n<current_script>\n%s\n</current_script>\n"+
 			"Do not rewrite it. Change only what a voice would read badly, following the rules above: how websites, emails, "+
 			"addresses, numbers, times, dates and abbreviations are written. Keep the wording, sections, blocks, pauses, "+
-			"[tags] and {{variables}} exactly as they are otherwise. Write one draft, and in its notes list what you changed, "+
+			"[tags] and {{variables}} exactly as they are otherwise. Fix variable values that would be read badly with "+
+			"pronunciations, not in the script. Write one draft, and in its notes list what you changed, "+
 			"or say nothing needed changing.\n", in.CurrentScript)
 	case in.CurrentScript != "":
 		fmt.Fprintf(&p, "\nThis is the current script. Revise it rather than starting over:\n<current_script>\n%s\n</current_script>\n", in.CurrentScript)
@@ -193,17 +265,40 @@ func Generate(ctx context.Context, a llm.Adapter, in Input, onEvent func(llm.Eve
 
 	raw, err := a.GenerateJSON(ctx, llm.Request{System: system, Prompt: p.String(), Schema: schema, OnEvent: onEvent})
 	if err != nil {
-		return nil, err
+		return Result{}, err
 	}
 	var out struct {
-		Greetings []Suggestion `json:"greetings"`
+		Greetings      []Suggestion  `json:"greetings"`
+		Pronunciations []VariableFix `json:"pronunciations"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("could not read the model's reply: %w", err)
+		return Result{}, fmt.Errorf("could not read the model's reply: %w", err)
 	}
 	// Normalise the markup so what the user sees is exactly what the editor will parse.
 	for i := range out.Greetings {
 		out.Greetings[i].Script = script.Serialize(script.Parse(out.Greetings[i].Script))
 	}
-	return out.Greetings, nil
+	return Result{Suggestions: out.Greetings, Pronunciations: CleanFixes(out.Pronunciations, values, in.Pronunciations)}, nil
+}
+
+// CleanFixes keeps the proposed fixes that name text really in a variable's value and that
+// the existing pronunciations don't already cover, one per word, and fills in each Value.
+func CleanFixes(fixes []VariableFix, values map[string]string, existing []script.Rule) []VariableFix {
+	pron := script.NewPronouncer(existing)
+	seen := map[string]bool{}
+	out := []VariableFix{}
+	for _, f := range fixes {
+		f.Variable = strings.Trim(strings.TrimSpace(f.Variable), "{} ")
+		f.Word, f.SayAs = strings.TrimSpace(f.Word), strings.TrimSpace(f.SayAs)
+		key := strings.ToLower(f.Word)
+		val, ok := values[f.Variable]
+		if !ok || f.Word == "" || f.SayAs == "" || strings.EqualFold(f.Word, f.SayAs) || seen[key] ||
+			!strings.Contains(strings.ToLower(val), key) || pron.Apply(f.Word) != f.Word {
+			continue
+		}
+		seen[key] = true
+		f.Value = val
+		out = append(out, f)
+	}
+	return out
 }

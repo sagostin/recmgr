@@ -576,6 +576,17 @@ func (a *API) prepareSuggest(r *http.Request) (suggestRequest, llm.Adapter, erro
 			in.Profile = c.Profile.V
 		}
 	}
+	if in.GreetingID != "" {
+		// The greeting's saved values are what the voice reads; values the client sends win.
+		saved, err := a.store.GreetingVariables(r.Context(), in.GreetingID)
+		if err != nil {
+			return in, nil, err
+		}
+		for k, v := range in.Variables {
+			saved[k] = v
+		}
+		in.Variables = saved
+	}
 	if strings.TrimSpace(in.CompanyName) == "" {
 		return in, nil, fmt.Errorf("%w: company name is required", store.ErrInvalid)
 	}
@@ -610,11 +621,11 @@ func (a *API) suggest(w http.ResponseWriter, r *http.Request) error {
 		}
 		return fmt.Errorf("%w: %v", store.ErrInvalid, err)
 	}
-	return writeJSON(w, map[string]any{"suggestions": out})
+	return writeJSON(w, out)
 }
 
 // runSuggest drafts and logs the call, so slow or failed drafts show up in the server log.
-func (a *API) runSuggest(ctx context.Context, ad llm.Adapter, in suggestRequest, onEvent func(llm.Event)) ([]suggest.Suggestion, error) {
+func (a *API) runSuggest(ctx context.Context, ad llm.Adapter, in suggestRequest, onEvent func(llm.Event)) (suggest.Result, error) {
 	start := time.Now()
 	log.Printf("suggest: provider=%s tts=%s types=%v variants=%d fix=%v rules=%d pronunciations=%d started",
 		in.Provider, in.TTSProvider, in.Types, in.Variants, in.FixForSpeech, len(in.WritingRules), len(in.Pronunciations))
@@ -624,15 +635,15 @@ func (a *API) runSuggest(ctx context.Context, ad llm.Adapter, in suggestRequest,
 	}
 	if err != nil {
 		log.Printf("suggest: provider=%s failed after %s: %v", in.Provider, time.Since(start).Round(time.Second), err)
-		return nil, err
+		return out, err
 	}
-	log.Printf("suggest: provider=%s done in %s, %d drafts", in.Provider, time.Since(start).Round(time.Second), len(out))
+	log.Printf("suggest: provider=%s done in %s, %d drafts, %d variable pronunciations", in.Provider, time.Since(start).Round(time.Second), len(out.Suggestions), len(out.Pronunciations))
 	return out, nil
 }
 
 // suggestStream drafts like suggest but streams progress as newline-delimited JSON:
 // {"type":"thinking"|"text","text":...} as the model writes, {"type":"ping","elapsed":s}
-// every few seconds, then {"type":"done","suggestions":[...]} or {"type":"error","error":...}.
+// every few seconds, then {"type":"done","suggestions":[...],"pronunciations":[...]} or {"type":"error","error":...}.
 func (a *API) suggestStream(w http.ResponseWriter, r *http.Request) error {
 	in, ad, err := a.prepareSuggest(r)
 	if err != nil {
@@ -647,7 +658,7 @@ func (a *API) suggestStream(w http.ResponseWriter, r *http.Request) error {
 		st.send(map[string]any{"type": "error", "error": err.Error()})
 		return nil
 	}
-	st.send(map[string]any{"type": "done", "suggestions": out})
+	st.send(map[string]any{"type": "done", "suggestions": out.Suggestions, "pronunciations": out.Pronunciations})
 	return nil
 }
 

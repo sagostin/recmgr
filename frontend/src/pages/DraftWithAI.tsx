@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { api, tagFromType, type Greeting, type Provider, type Suggestion } from '../api'
+import { api, tagFromType, type Greeting, type PronScope, type Provider, type Suggestion } from '../api'
 import { useApp } from '../context'
 import { ScriptEditor } from '../components/ScriptEditor'
 import { Icon, Modal, Spinner } from '../components/ui'
 import { AIActivity, applyEvent, startProgress, type AIProgress } from '../components/AIActivity'
+import { mergeFixes, saveFixes, VariableFixList, type FixPick } from '../components/Pronunciations'
 
 // Redraft or revise one greeting's script with an LLM, from inside the editor.
 export function DraftWithAI({ greeting, script, onClose, onUse }: {
@@ -13,7 +14,7 @@ export function DraftWithAI({ greeting, script, onClose, onUse }: {
   onClose: () => void
   onUse: (script: string) => void
 }) {
-  const { meta, fail } = useApp()
+  const { meta, fail, toast } = useApp()
   const [llms, setLLMs] = useState<Provider[] | null>(null)
   const [provider, setProvider] = useState('')
   // Start from the first tag that names a greeting type (after-hours -> after_hours).
@@ -25,6 +26,16 @@ export function DraftWithAI({ greeting, script, onClose, onUse }: {
   const [results, setResults] = useState<Suggestion[]>([])
   const [pick, setPick] = useState(0)
   const [progress, setProgress] = useState<AIProgress | null>(null)
+  const [fixes, setFixes] = useState<FixPick[]>([])
+  // Where proposed variable pronunciations are saved. Values like the phone or website are
+  // usually the customer's, so they default to the customer's list when there is one.
+  const scopes: PronScope[] = [
+    ...(greeting.customer_id ? [{ customer_id: greeting.customer_id }] : []),
+    ...(greeting.project_id ? [{ project_id: greeting.project_id }] : []),
+    { greeting_id: greeting.id },
+  ]
+  const [fixScope, setFixScope] = useState<PronScope>(scopes[0])
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     api.providers('llm').then((ps) => {
@@ -38,7 +49,7 @@ export function DraftWithAI({ greeting, script, onClose, onUse }: {
     setBusy(true)
     setProgress(startProgress())
     try {
-      const { suggestions } = await api.suggest({
+      const { suggestions, pronunciations } = await api.suggest({
         provider,
         customer_id: greeting.customer_id ?? undefined,
         greeting_id: greeting.id,
@@ -53,6 +64,7 @@ export function DraftWithAI({ greeting, script, onClose, onUse }: {
       }, (ev) => setProgress((p) => p && applyEvent(p, ev)))
       setProgress((p) => p && { ...p, finished: Date.now() })
       setResults(suggestions)
+      setFixes(mergeFixes([], pronunciations))
       setPick(0)
     } catch (e) {
       setProgress((p) => p && { ...p, error: e instanceof Error ? e.message : String(e) })
@@ -76,7 +88,13 @@ export function DraftWithAI({ greeting, script, onClose, onUse }: {
       footer={chosen ? (
         <>
           <button className="btn btn-ghost" onClick={() => setResults([])}>Back</button>
-          <button className="btn btn-primary" onClick={() => onUse(chosen.script)}>Replace script</button>
+          <button className="btn btn-primary" disabled={saving} onClick={async () => {
+            setSaving(true)
+            const n = await saveFixes(fixes, fixScope, fail)
+            setSaving(false)
+            if (n) toast(`Saved ${n} pronunciation${n === 1 ? '' : 's'} for variable values`)
+            onUse(chosen.script)
+          }}>{saving ? <><Spinner small /> Saving…</> : 'Replace script'}</button>
         </>
       ) : (
         <>
@@ -129,6 +147,7 @@ export function DraftWithAI({ greeting, script, onClose, onUse }: {
             </div>
           )}
           {chosen.notes && <p className="note"><Icon name="sparkle" /> {chosen.notes}</p>}
+          <VariableFixList fixes={fixes} onChange={setFixes} scopes={scopes} scope={fixScope} onScope={setFixScope} />
           <ScriptEditor value={chosen.script} onChange={(v) => setResults(results.map((r, i) => i === pick ? { ...r, script: v } : r))} minRows={12} />
         </div>
       )}

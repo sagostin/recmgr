@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { api, type PronScope, type Pronunciation, type Provider, type WritingRule } from '../api'
+import { api, type PronScope, type Pronunciation, type Provider, type VariableFix, type WritingRule } from '../api'
 import { useAuth } from '../auth'
 import { useApp } from '../context'
 import { ProviderSelect } from './VoicePicker'
@@ -17,6 +17,64 @@ const ownHelp: Record<Level, string> = {
   project: 'Every greeting in this project. Wins over the customer and shared entries; a greeting can still override it.',
   customer: "Every one of this customer's greetings. Wins over shared entries; a project or greeting can still override it.",
   shared: 'Swapped into every greeting just before it is sent to a voice; the AI writer is told about them too. Customers, projects and greetings can add their own, which win for the same word.',
+}
+
+export type FixPick = VariableFix & { on: boolean }
+
+// mergeFixes adds newly proposed variable fixes to a list, one per word, ticked.
+export const mergeFixes = (have: FixPick[], add: VariableFix[]): FixPick[] => {
+  const seen = new Set(have.map((f) => f.word.toLowerCase()))
+  return [...have, ...add.filter((f) => !seen.has(f.word.toLowerCase())).map((f) => ({ ...f, on: true }))]
+}
+
+// saveFixes saves the ticked fixes as pronunciations in one list and returns how many were saved.
+export async function saveFixes(fixes: FixPick[], scope: PronScope, fail: (e: unknown) => void): Promise<number> {
+  let n = 0
+  for (const f of fixes.filter((f) => f.on)) {
+    try {
+      await api.savePronunciation({ word: f.word, say_as: f.say_as, match_case: false, customer_id: scope.customer_id ?? null, project_id: scope.project_id ?? null, greeting_id: scope.greeting_id ?? null })
+      n++
+    } catch (e) {
+      fail(e)
+    }
+  }
+  return n
+}
+
+// VariableFixList shows the pronunciations the AI writer proposes for variable values, so the
+// script keeps {{variables}} while the voice reads their values properly.
+export function VariableFixList({ fixes, onChange, scopes, scope, onScope }: {
+  fixes: FixPick[]
+  onChange: (f: FixPick[]) => void
+  scopes: PronScope[]
+  scope: PronScope
+  onScope: (s: PronScope) => void
+}) {
+  if (!fixes.length) return null
+  const on = fixes.filter((f) => f.on).length
+  return (
+    <div className="var-fixes">
+      <div className="var-fixes-head">
+        <strong>Fix how variables are read</strong>
+        {scopes.length > 1 && (
+          <label className="field-inline">Save to
+            <select className="input input-sm" value={scopeLevel(scope)} onChange={(e) => onScope(scopes.find((s) => scopeLevel(s) === e.target.value) ?? scope)}>
+              {scopes.map((s) => <option key={scopeLevel(s)} value={scopeLevel(s)}>{levelName[scopeLevel(s)]}</option>)}
+            </select>
+          </label>
+        )}
+      </div>
+      <p className="muted small">The script keeps the {'{{variables}}'}; these pronunciations make the voice read their values properly. {on ? `${on} will be saved` : 'None will be saved'} when you use the draft.</p>
+      {fixes.map((f, i) => (
+        <label className="check var-fix" key={f.word}>
+          <input type="checkbox" checked={f.on} onChange={(e) => onChange(fixes.map((x, j) => j === i ? { ...x, on: e.target.checked } : x))} />
+          <span><code>{`{{${f.variable}}}`}</code> {f.word !== f.value && <span className="muted">{f.value}: </span>}
+            <strong>{f.word}</strong> → <input className="input input-sm" value={f.say_as} aria-label={`Say ${f.word} as`}
+              onChange={(e) => onChange(fixes.map((x, j) => j === i ? { ...x, say_as: e.target.value } : x))} /></span>
+        </label>
+      ))}
+    </div>
+  )
 }
 
 // Editable list of pronunciation overrides at one level (shared, a customer, a project or a

@@ -179,6 +179,30 @@ func (s *Store) pronouncer(ctx context.Context, g *models.Greeting) (*script.Pro
 	return script.NewPronouncer(rules), nil
 }
 
+// GreetingVariables returns a greeting's saved variable values.
+func (s *Store) GreetingVariables(ctx context.Context, id string) (map[string]string, error) {
+	g, err := s.getGreeting(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for k, v := range g.Variables.V {
+		out[k] = v
+	}
+	return out, nil
+}
+
+// spokenVariables lists how the voice reads each value the pronunciations change.
+func spokenVariables(vars map[string]string, pr *script.Pronouncer) map[string]string {
+	out := map[string]string{}
+	for k, v := range vars {
+		if said := pr.Apply(v); said != v {
+			out[k] = said
+		}
+	}
+	return out
+}
+
 // copyPronunciations gives a copied greeting or cloned project the entries of
 // its source. col is "greeting_id" or "project_id".
 func copyPronunciations(tx *gorm.DB, col, from, to string) error {

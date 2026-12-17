@@ -7,6 +7,7 @@ import { ScriptEditor } from '../components/ScriptEditor'
 import { ProviderSelect, VoicePicker } from '../components/VoicePicker'
 import { Icon, Spinner } from '../components/ui'
 import { AIActivity, applyEvent, startProgress, type AIProgress } from '../components/AIActivity'
+import { mergeFixes, saveFixes, VariableFixList, type FixPick } from '../components/Pronunciations'
 import { templates } from '../templates'
 
 type Draft = { key: number; type: string; title: string; script: string; notes: string; include: boolean; busy?: boolean; progress?: AIProgress }
@@ -26,6 +27,7 @@ export function Wizard() {
   const [types, setTypes] = useState<string[]>(['day', 'after_hours', 'holiday'])
   const [holiday, setHoliday] = useState('')
   const [variants, setVariants] = useState(1)
+  const [fixes, setFixes] = useState<FixPick[]>([])
   const [instructions, setInstructions] = useState('')
   const [drafts, setDrafts] = useState<Draft[]>([])
   const [busy, setBusy] = useState(false)
@@ -82,12 +84,13 @@ export function Wizard() {
     setBusy(true)
     setProgress(startProgress())
     try {
-      const { suggestions } = await api.suggest({
+      const { suggestions, pronunciations } = await api.suggest({
         provider: llm, customer_id: customer.id, tts_provider: tts || undefined, types, variants, instructions,
         holiday_name: types.includes('holiday') ? holiday : undefined,
       }, (ev) => setProgress((p) => p && applyEvent(p, ev)))
       setProgress(null)
       setDrafts(add(suggestions))
+      setFixes(mergeFixes([], pronunciations))
       setStep(2)
     } catch (e) {
       setProgress((p) => p && { ...p, error: e instanceof Error ? e.message : String(e) })
@@ -106,11 +109,12 @@ export function Wizard() {
     const update = (f: (x: Draft) => Partial<Draft>) => setDrafts((ds) => ds.map((x) => x.key === d.key ? { ...x, ...f(x) } : x))
     update(() => ({ busy: true, progress: startProgress() }))
     try {
-      const { suggestions } = await api.suggest({
+      const { suggestions, pronunciations } = await api.suggest({
         provider: llm, customer_id: customer.id, tts_provider: tts || undefined, types: [d.type], instructions,
         holiday_name: d.type === 'holiday' ? holiday : undefined, current_script: d.script,
       }, (ev) => update((x) => ({ progress: x.progress && applyEvent(x.progress, ev) })))
       const s = suggestions[0]
+      setFixes((fs) => mergeFixes(fs, pronunciations))
       update(() => ({ ...s, busy: false, progress: undefined }))
     } catch (e) {
       fail(e)
@@ -145,6 +149,10 @@ export function Wizard() {
           tags: [tagFromType(d.type)], script: d.script, provider: tts, voice, variables: v,
         }
       }), generateNow)
+      if (customer.id) {
+        const n = await saveFixes(fixes, { customer_id: customer.id }, fail)
+        if (n) toast(`Saved ${n} pronunciation${n === 1 ? '' : 's'} for variable values`)
+      }
       toast(`Created ${chosen.length} greeting${chosen.length === 1 ? '' : 's'}`)
       nav(project_id ? `/projects/${project_id}` : `/customers/${customer.id}`)
     } catch (e) {
@@ -245,6 +253,11 @@ export function Wizard() {
 
       {step === 2 && (
         <section className="review">
+          {fixes.length > 0 && (
+            <div className="card">
+              <VariableFixList fixes={fixes} onChange={setFixes} scopes={[{ customer_id: customer.id }]} scope={{ customer_id: customer.id }} onScope={() => {}} />
+            </div>
+          )}
           {drafts.map((d) => (
             <article key={d.key} className={d.include ? 'card draft' : 'card draft is-off'}>
               <header className="draft-head">

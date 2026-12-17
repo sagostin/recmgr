@@ -958,13 +958,16 @@ function VariablesModal({ g, onClose, onSave }: { g: Greeting; onClose: () => vo
     <Modal title="Variables" onClose={onClose}
       footer={<><button className="btn btn-ghost" onClick={onClose}>Cancel</button>
         <button className="btn btn-primary" onClick={() => onSave(Object.fromEntries(vars.filter(([k]) => k.trim()).map(([k, v]) => [k.trim(), v])))}>Save</button></>}>
-      <p className="muted">Write <code>{'{{name}}'}</code> in the script; the value here is spoken in its place. Blocks that use a changed variable are marked out of date.</p>
+      <p className="muted">Write <code>{'{{name}}'}</code> in the script; the value here is spoken in its place, with the pronunciation lists applied to it. Blocks that use a changed variable are marked out of date.</p>
       <div className="var-table">
         {vars.map(([k, v], i) => (
           <div className="var-row" key={i}>
             <input className="input" value={k} placeholder="name" onChange={(e) => setVars(vars.map((r, j) => j === i ? [e.target.value, r[1]] : r))} />
             <input className="input" value={v} placeholder={used.includes(k) ? 'Used in script: needs a value' : 'value'} onChange={(e) => setVars(vars.map((r, j) => j === i ? [r[0], e.target.value] : r))} />
             <button className="btn-icon" aria-label="Remove" onClick={() => setVars(vars.filter((_, j) => j !== i))}><Icon name="x" /></button>
+            {g.spoken_variables?.[k] && v === g.variables[k] && (
+              <small className="muted var-spoken" title="From the pronunciation lists">Voice reads: {g.spoken_variables[k]}</small>
+            )}
           </div>
         ))}
       </div>
