@@ -838,6 +838,7 @@ func (s *Store) Enqueue(ctx context.Context, greetingID string, blockIDs []strin
 	for _, id := range blockIDs {
 		want[id] = true
 	}
+	ctx2 := readingContext(v.Sections)
 	var takes []models.Take
 	for _, sec := range v.Sections {
 		for _, b := range sec.Blocks {
@@ -857,6 +858,7 @@ func (s *Store) Enqueue(ctx context.Context, greetingID string, blockIDs []strin
 				ID: uuid.NewString(), BlockID: b.ID, Status: models.TakePending, CreatedBy: &userID,
 				Provider: b.Spec.Provider, Voice: b.Spec.Voice, Text: b.Spec.Text, Speed: b.Spec.Speed,
 				Model: b.Spec.Model, Instructions: b.Spec.Instructions, SpecHash: b.Spec.Hash(),
+				PrevText: ctx2[b.ID].prev, NextText: ctx2[b.ID].next,
 			})
 		}
 	}
@@ -878,6 +880,68 @@ func (s *Store) Enqueue(ctx context.Context, greetingID string, blockIDs []strin
 		}
 		return s.record(tx, &g, models.RevGenerate, s.voiceNote(tx, takes), texts, userID)
 	})
+}
+
+// contextChars caps how much neighbouring script is sent with a block.
+const contextChars = 500
+
+type around struct{ prev, next string }
+
+// readingContext gives each speech block the script read just before and after
+// it by the same voice, across pauses, clips and sections, so a block recorded
+// on its own still sounds like part of one continuous reading.
+func readingContext(secs []SectionView) map[string]around {
+	var speech []BlockView
+	for _, sec := range secs {
+		for _, b := range sec.Blocks {
+			if b.Kind == script.KindSpeech && strings.TrimSpace(b.Spec.Text) != "" {
+				speech = append(speech, b)
+			}
+		}
+	}
+	same := func(a, b BlockView) bool { return a.Spec.Provider == b.Spec.Provider && a.Spec.Voice == b.Spec.Voice }
+	out := make(map[string]around, len(speech))
+	for i, b := range speech {
+		var prev, next []string
+		n := 0
+		for j := i - 1; j >= 0 && same(speech[j], b) && n < contextChars; j-- {
+			t := strings.TrimSpace(speech[j].Spec.Text)
+			prev = append([]string{t}, prev...)
+			n += len(t)
+		}
+		n = 0
+		for j := i + 1; j < len(speech) && same(speech[j], b) && n < contextChars; j++ {
+			t := strings.TrimSpace(speech[j].Spec.Text)
+			next = append(next, t)
+			n += len(t)
+		}
+		out[b.ID] = around{prev: tailChars(strings.Join(prev, " "), contextChars), next: headChars(strings.Join(next, " "), contextChars)}
+	}
+	return out
+}
+
+// tailChars keeps the last n bytes of s, starting on a word.
+func tailChars(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[len(s)-n:]
+	if i := strings.IndexByte(s, ' '); i >= 0 {
+		s = s[i+1:]
+	}
+	return s
+}
+
+// headChars keeps the first n bytes of s, ending on a word.
+func headChars(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	s = s[:n]
+	if i := strings.LastIndexByte(s, ' '); i >= 0 {
+		s = s[:i]
+	}
+	return s
 }
 
 // voiceNote names the voices a batch of takes used: "ElevenLabs · Rachel".

@@ -21,6 +21,10 @@ type Request struct {
 	Model        string
 	Instructions string
 	Speed        float64
+	// PrevText and NextText are the words read just before and after this text.
+	// Providers that accept context use them to keep one delivery across clips.
+	PrevText string
+	NextText string
 }
 
 // Audio is provider output. RawRate > 0 means Data is raw mono s16le PCM at
@@ -92,6 +96,8 @@ var Types = []Type{
 		Options: []Field{
 			{Key: "stability", Label: "Stability", Placeholder: "0.5"},
 			{Key: "similarity_boost", Label: "Similarity boost", Placeholder: "0.75"},
+			{Key: "style", Label: "Style exaggeration", Placeholder: "0"},
+			{Key: "seed", Label: "Seed", Placeholder: "e.g. 42", Help: "Same seed for every block makes the reading more consistent."},
 		},
 		new: func(c Config) Adapter { return &elevenLabs{c} },
 	},

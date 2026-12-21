@@ -86,7 +86,7 @@ func (w *Worker) synthesize(ctx context.Context, t *models.Take) ([]byte, error)
 	if err != nil {
 		return nil, err
 	}
-	out, err := a.Synthesize(ctx, tts.Request{Text: t.Text, Voice: t.Voice, Model: t.Model, Instructions: t.Instructions, Speed: t.Speed})
+	out, err := a.Synthesize(ctx, tts.Request{Text: t.Text, Voice: t.Voice, Model: t.Model, Instructions: t.Instructions, Speed: t.Speed, PrevText: t.PrevText, NextText: t.NextText})
 	if err != nil {
 		return nil, err
 	}

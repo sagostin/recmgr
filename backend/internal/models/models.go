@@ -260,22 +260,26 @@ const (
 )
 
 type Take struct {
-	ID           string     `gorm:"type:uuid;primaryKey" json:"id"`
-	BlockID      string     `gorm:"type:uuid;not null;index:takes_block_idx,priority:1" json:"block_id"`
-	Status       string     `gorm:"not null;default:'pending';check:status IN ('pending','processing','ready','failed');index:takes_pending_idx,where:status = 'pending'" json:"status"`
-	Provider     string     `gorm:"not null" json:"provider"`
-	Voice        string     `gorm:"not null;default:''" json:"voice"`
-	Text         string     `gorm:"not null" json:"text"`
-	Speed        float64    `gorm:"not null;default:1" json:"speed"`
-	Model        string     `gorm:"not null;default:''" json:"model"`
-	Instructions string     `gorm:"not null;default:''" json:"instructions"`
-	SpecHash     string     `gorm:"not null" json:"-"`
-	DurationMs   int        `gorm:"not null;default:0" json:"duration_ms"`
-	TrimmedMs    int        `gorm:"not null;default:0" json:"trimmed_ms"` // length with the silence around it trimmed, as exported
-	Error        string     `gorm:"not null;default:''" json:"error"`
-	CreatedAt    time.Time  `gorm:"index:takes_block_idx,priority:2,sort:desc" json:"created_at"`
-	FinishedAt   *time.Time `json:"finished_at"`
-	CreatedBy    *string    `gorm:"type:uuid" json:"created_by"`
+	ID           string  `gorm:"type:uuid;primaryKey" json:"id"`
+	BlockID      string  `gorm:"type:uuid;not null;index:takes_block_idx,priority:1" json:"block_id"`
+	Status       string  `gorm:"not null;default:'pending';check:status IN ('pending','processing','ready','failed');index:takes_pending_idx,where:status = 'pending'" json:"status"`
+	Provider     string  `gorm:"not null" json:"provider"`
+	Voice        string  `gorm:"not null;default:''" json:"voice"`
+	Text         string  `gorm:"not null" json:"text"`
+	Speed        float64 `gorm:"not null;default:1" json:"speed"`
+	Model        string  `gorm:"not null;default:''" json:"model"`
+	Instructions string  `gorm:"not null;default:''" json:"instructions"`
+	// PrevText and NextText are the script around this block when it was queued,
+	// sent as context so a block reads as part of one continuous delivery.
+	PrevText   string     `gorm:"not null;default:''" json:"-"`
+	NextText   string     `gorm:"not null;default:''" json:"-"`
+	SpecHash   string     `gorm:"not null" json:"-"`
+	DurationMs int        `gorm:"not null;default:0" json:"duration_ms"`
+	TrimmedMs  int        `gorm:"not null;default:0" json:"trimmed_ms"` // length with the silence around it trimmed, as exported
+	Error      string     `gorm:"not null;default:''" json:"error"`
+	CreatedAt  time.Time  `gorm:"index:takes_block_idx,priority:2,sort:desc" json:"created_at"`
+	FinishedAt *time.Time `json:"finished_at"`
+	CreatedBy  *string    `gorm:"type:uuid" json:"created_by"`
 	// CreatedByName is filled in for API responses; not a column.
 	CreatedByName string     `gorm:"-" json:"created_by_name"`
 	Audio         *TakeAudio `gorm:"constraint:OnDelete:CASCADE" json:"-"`

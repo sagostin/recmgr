@@ -78,6 +78,18 @@ func (p *elevenLabs) Synthesize(ctx context.Context, r Request) (Audio, error) {
 		}
 	}
 	body := map[string]any{"text": r.Text, "model_id": p.c.Model}
+	// Without context each block is read as a standalone utterance, so lines of
+	// one greeting come back in different tones. The neighbouring text lets
+	// ElevenLabs carry the same delivery across them.
+	if r.PrevText != "" {
+		body["previous_text"] = r.PrevText
+	}
+	if r.NextText != "" {
+		body["next_text"] = r.NextText
+	}
+	if seed, err := strconv.ParseUint(strings.TrimSpace(p.c.Options["seed"]), 10, 32); err == nil {
+		body["seed"] = seed
+	}
 	if len(settings) > 0 {
 		body["voice_settings"] = settings
 	}
