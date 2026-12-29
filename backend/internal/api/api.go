@@ -144,6 +144,9 @@ func (a *API) Handler() http.Handler {
 	h("POST /api/greetings/{id}/layers", editor, a.addLayer)
 	h("PATCH /api/layers/{id}", editor, a.updateLayer)
 	h("DELETE /api/layers/{id}", editor, a.deleteLayer)
+	h("POST /api/greetings/{id}/splits", editor, a.addSplit)
+	h("PATCH /api/splits/{id}", editor, a.moveSplit)
+	h("DELETE /api/splits/{id}", editor, a.deleteSplit)
 	h("GET /api/greetings/{id}/revisions", viewer, a.listRevisions)
 	h("POST /api/greetings/{id}/revisions/{rev}/restore", editor, a.restoreRevision)
 	h("PATCH /api/greetings/{id}/revisions/{rev}", editor, a.labelRevision)
@@ -919,11 +922,11 @@ func (a *API) greetingAudio(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// splitExport sends a zip with one file per block or per section, plus an
+// splitExport sends a zip with one file per block, section or part, plus an
 // index.csv mapping each file to its section and script text.
 func (a *API) splitExport(w http.ResponseWriter, r *http.Request, id, by, format string) error {
-	if by != "block" && by != "section" {
-		return fmt.Errorf("%w: split must be block or section", store.ErrInvalid)
+	if by != "block" && by != "section" && by != "part" {
+		return fmt.Errorf("%w: split must be block, section or part", store.ErrInvalid)
 	}
 	fm, ok := audio.FormatByID(format)
 	if !ok {
@@ -1004,12 +1007,17 @@ func (a *API) listRevisions(w http.ResponseWriter, r *http.Request) error {
 func (a *API) restoreRevision(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		BaseVersion *int `json:"base_version"`
+		Timeline    bool `json:"timeline"` // everything on the timeline, not just the script
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
 	id := r.PathValue("id")
-	if err := a.store.RestoreRevision(r.Context(), id, r.PathValue("rev"), in.BaseVersion, uid(r)); err != nil {
+	restore := a.store.RestoreRevision
+	if in.Timeline {
+		restore = a.store.RestoreTimeline
+	}
+	if err := restore(r.Context(), id, r.PathValue("rev"), in.BaseVersion, uid(r)); err != nil {
 		return err
 	}
 	return a.respondGreeting(w, r, id)
@@ -1085,6 +1093,44 @@ func (a *API) updateLayer(w http.ResponseWriter, r *http.Request) error {
 
 func (a *API) deleteLayer(w http.ResponseWriter, r *http.Request) error {
 	gid, err := a.store.DeleteLayer(r.Context(), r.PathValue("id"), uid(r))
+	if err != nil {
+		return err
+	}
+	return a.respondGreeting(w, r, gid)
+}
+
+// Splits: where the greeting is cut into separate files.
+
+func (a *API) addSplit(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		AtMs int `json:"at_ms"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	id := r.PathValue("id")
+	if err := a.store.AddSplit(r.Context(), id, in.AtMs, uid(r)); err != nil {
+		return err
+	}
+	return a.respondGreeting(w, r, id)
+}
+
+func (a *API) moveSplit(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		AtMs int `json:"at_ms"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	gid, err := a.store.MoveSplit(r.Context(), r.PathValue("id"), in.AtMs, uid(r))
+	if err != nil {
+		return err
+	}
+	return a.respondGreeting(w, r, gid)
+}
+
+func (a *API) deleteSplit(w http.ResponseWriter, r *http.Request) error {
+	gid, err := a.store.DeleteSplit(r.Context(), r.PathValue("id"), uid(r))
 	if err != nil {
 		return err
 	}

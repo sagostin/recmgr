@@ -18,6 +18,8 @@ const paths: Record<string, ReactNode> = {
   download: <><path d="M8 3v8M5 8l3 3 3-3" /><path d="M3 11v2h10v-2" /></>,
   sparkle: <path d="M8 2l1.4 4.1L13.5 8 9.4 9.4 8 13.5 6.6 9.4 2.5 8l4.1-1.9z" />,
   check: <path d="M3.5 8.5l3 3 6-7" />,
+  scissors: <><circle cx="4" cy="4.5" r="1.8" /><circle cx="4" cy="11.5" r="1.8" /><path d="M5.5 5.5L13.5 11.5M5.5 10.5L13.5 4.5" /></>,
+  tracks: <><path d="M2.5 4.5h7M5 8h8.5M3.5 11.5h5" /></>,
   x: <path d="M4 4l8 8M12 4l-8 8" />,
   pause: <><path d="M6 4v8M10 4v8" /></>,
   edit: <path d="M10.5 3l2.5 2.5L6 12.5H3.5V10z" />,

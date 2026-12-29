@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"recording-manager/internal/audio"
 	"recording-manager/internal/models"
@@ -19,14 +20,19 @@ type ExportFile struct {
 }
 
 // SplitExport returns a greeting's audio as separate pieces.
-// by is "block" (each speech block's current take and each clip, pauses left out) or
-// "section" (each section assembled with its pauses and gaps).
+// by is "block" (each speech block's current take and each clip, pauses left out),
+// "section" (each section assembled with its pauses and gaps) or "part" (the
+// full mix, tracks included, cut at the timeline's splits).
 func (s *Store) SplitExport(ctx context.Context, greetingID, by string) ([]ExportFile, models.Settings, error) {
 	g, err := s.getGreeting(ctx, greetingID)
 	if err != nil {
 		return nil, models.Settings{}, err
 	}
 	st := g.Settings.V
+	if by == "part" {
+		out, err := s.partExport(ctx, g)
+		return out, st, err
+	}
 	var blocks []models.Block
 	if err := s.db.WithContext(ctx).Where("greeting_id = ?", greetingID).Order("section_index, position").Find(&blocks).Error; err != nil {
 		return nil, st, err
@@ -81,6 +87,32 @@ func (s *Store) SplitExport(ctx context.Context, greetingID, by string) ([]Expor
 		})
 	}
 	return out, st, nil
+}
+
+// partExport is the greeting as it plays, one file per part between its splits.
+func (s *Store) partExport(ctx context.Context, g *models.Greeting) ([]ExportFile, error) {
+	mix, _, err := s.Assemble(ctx, g.ID, -1)
+	if err != nil {
+		return nil, err
+	}
+	a, err := s.arrange(ctx, g.ID)
+	if err != nil {
+		return nil, err
+	}
+	var out []ExportFile
+	for _, p := range partsOf(a.cuts, a.total, a.lead, a.raw, a.spans) {
+		f := ExportFile{Name: p.Name, Section: p.section, PCM: mix}
+		if len(a.cuts) > 0 {
+			f.PCM = audio.Slice(mix, p.StartMs, p.StartMs+p.DurationMs, partFadeMs)
+		}
+		var text []string
+		for _, i := range p.blocks {
+			text = append(text, exportText(a.raw[i], g.Variables.V))
+		}
+		f.Text = strings.Join(text, " ")
+		out = append(out, f)
+	}
+	return out, nil
 }
 
 // BlockExport returns one speech block's current recording.

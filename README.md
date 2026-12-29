@@ -8,7 +8,7 @@ A portal for writing, generating and managing customer phone greetings (auto att
 - **Many providers.** OpenAI (and any OpenAI-compatible TTS server), ElevenLabs, Deepgram Aura, Google Cloud, Azure Speech, a bundled offline voice (espeak-ng) and a test tone. Mix voices per block.
 - **AI-drafted scripts.** Enter a company's details (hours, departments, phone, tone…) and get day, after-hours, holiday and other greetings drafted. Works with Claude (Anthropic) or any OpenAI-compatible chat endpoint: OpenAI, Azure OpenAI, OpenRouter, Groq, Ollama, LM Studio, vLLM.
 - **Telephony exports.** WAV 8 kHz PCM, µ-law, A-law, 16 kHz, 24 kHz and MP3, with optional loudness normalisation and silence trimming.
-- **Timeline and music.** See the greeting as it exports, move and cut blocks, and lay music or effects under the voice with automatic ducking.
+- **Timeline and music.** See the greeting as it exports, move and cut blocks, lay music or effects under the voice with automatic ducking, and split the result into separate files.
 - **Audio library.** Hold music, jingles and effects kept once, with licence details, for use in any greeting.
 - **Speech rules.** Writing rules the AI follows and pronunciations swapped in before audio is made, shared or per customer, project or greeting.
 - **Customer sharing.** Expiring links where customers listen, request changes and approve new versions, with no account needed.
@@ -109,6 +109,8 @@ Editors can also edit there:
 - **Cut:** select a block and drag its edges to cut audio off the start or end. Nothing is lost; drag back or use *Undo cuts*. A new recording of the block starts uncut.
 - **Duplicate** (⌘D) copies a block with its recording, so the copy plays straight away. **Split at playhead** (S) cuts an audio clip in two; split speech with `[break]` in the script instead.
 - **Remove** (Delete) waits a few seconds so it can be undone with the recording intact. ⌘Z undoes the other timeline edits too.
+- **Split into files:** see below.
+- **History** lists the latest versions of the timeline, each with **Roll back**. See [History](#history).
 
 ### Tracks under the voice
 
@@ -120,6 +122,15 @@ Drop a kept clip (or an audio file) on the **Tracks** lane to play it under the 
 Drag a track to move it. It snaps to block starts and stays pinned to the block before it, so it keeps its place when the script changes. Drag its edges to trim it.
 
 **Before / After the voice** adds time for music to play alone. The mix goes into playback, downloads, section audio, share links and review snapshots. Per-block exports stay voice only.
+
+### Splitting into files
+
+**Split into files** turns on click-to-split: click the timeline to cut the greeting there, across the voice and every track. Splits snap to block edges. Drag a split by its scissors to move it, or select it and press Delete to remove it. With no clip selected, S splits at the playhead.
+
+- Each file stands on its own. Tracks fade out before a split and back in after it, using their own fades, and duck only under the voice in the same file. Playback, share links and single-file downloads include the same fades.
+- A split is pinned to the block it sits in or leads up to, so it stays put when recordings change length.
+- The **Files** lane shows each file's name and length. A file is named after the section it opens with.
+- When a greeting has splits, **Export** starts on **At splits**: a zip with one file per part, music included, plus `index.csv`.
 
 ## Sharing with customers
 
@@ -159,7 +170,10 @@ Every greeting keeps its past versions, shown on its **History** tab:
 - The editor saves as you type. Saves by the same person within 10 minutes of each other fold into one version, so the list stays readable. Edits that are undone leave no version behind.
 - Each generation records a checkpoint of the script, voice and settings that were sent, and lists the blocks it recorded.
 - Each version shows a line and word diff against the version before it or against the editor now. Changes to name, voice, speed, settings, variables and tags are listed as well.
-- A version can be named, for example "Sent to client". Restoring a version brings back its script only and adds a new version, so the restore can be undone.
+- Timeline edits (moves, cuts, tracks, splits, removed blocks) each get their own version, so every step can be rolled back to. Repeating the same change, such as adjusting one track's volume, folds into one version.
+- A version can be named, for example "Sent to client".
+- **Restore timeline** brings back the script with its recordings, cuts, tracks, splits, gaps and the time around the voice. Recordings of removed blocks are kept for this. Audio files deleted from the greeting can't be brought back, so their tracks are left out.
+- **Restore script only** brings back just the text. Versions from before timelines were kept offer only this. Either way a restore adds a new version, so it can be undone.
 
 ![A greeting's history with a word diff against the version before](docs/screenshots/history.png)
 
@@ -244,7 +258,7 @@ backend/
   internal/api        REST API
 frontend/src
   pages/GreetingEditor.tsx   script + blocks editor
-  components/Timeline.tsx    timeline, clip bin and tracks
+  components/Timeline.tsx    timeline, clip bin, tracks and file splits
   pages/Wizard.tsx           new project / AI drafting
   pages/Import.tsx           imports
   pages/Library.tsx          audio library

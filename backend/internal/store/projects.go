@@ -54,8 +54,8 @@ func (s *Store) projectQuery(ctx context.Context) *gorm.DB {
 	return s.db.WithContext(ctx).Table("projects p").
 		Select(`p.*, COALESCE(c.name, '') AS customer_name,
 			(SELECT count(*) FROM greetings g WHERE g.project_id = p.id) AS greeting_count,
-			(SELECT count(*) FROM blocks b JOIN greetings g ON g.id = b.greeting_id WHERE g.project_id = p.id AND b.kind = 'speech') AS speech_blocks,
-			(SELECT count(*) FROM blocks b JOIN greetings g ON g.id = b.greeting_id WHERE g.project_id = p.id AND b.kind = 'speech' AND b.current_take_id IS NOT NULL) AS recorded,
+			(SELECT count(*) FROM blocks b JOIN greetings g ON g.id = b.greeting_id WHERE g.project_id = p.id AND b.deleted_at IS NULL AND b.kind = 'speech') AS speech_blocks,
+			(SELECT count(*) FROM blocks b JOIN greetings g ON g.id = b.greeting_id WHERE g.project_id = p.id AND b.deleted_at IS NULL AND b.kind = 'speech' AND b.current_take_id IS NOT NULL) AS recorded,
 			GREATEST(p.updated_at, COALESCE((SELECT max(g.updated_at) FROM greetings g WHERE g.project_id = p.id), p.updated_at)) AS last_activity`).
 		Joins("LEFT JOIN customers c ON c.id = p.customer_id").
 		Order("lower(COALESCE(c.name, '')), lower(p.name)")
@@ -575,6 +575,10 @@ func (s *Store) DeleteFile(ctx context.Context, id string, force bool, userID st
 		if err := tx.Omit("data").First(&f, "id = ?", id).Error; err != nil {
 			return notFound(err, "file")
 		}
+		var g models.Greeting
+		if err := tx.Clauses(forUpdate).First(&g, "id = ?", f.GreetingID).Error; err != nil {
+			return notFound(err, "greeting")
+		}
 		var files []models.File
 		if err := tx.Omit("data").Where("greeting_id = ?", f.GreetingID).Order("created_at").Find(&files).Error; err != nil {
 			return err
@@ -595,6 +599,9 @@ func (s *Store) DeleteFile(ctx context.Context, id string, force bool, userID st
 				return err
 			}
 			if err := touch(tx, f.GreetingID, userID); err != nil {
+				return err
+			}
+			if err := s.record(tx, &g, models.RevTimeline, "Deleted "+shorten(f.Name, 40)+" and its tracks", nil, userID); err != nil {
 				return err
 			}
 		}

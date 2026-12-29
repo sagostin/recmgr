@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import {
   api, fileUrl, fmtDuration, greetingAudioUrl, takeUrl,
-  type Anchor, type Block, type Greeting, type KeptFile, type LayerInput, type Timeline, type TimelineClip, type TimelineLayer,
+  type Anchor, type Block, type Greeting, type KeptFile, type LayerInput, type Revision, type Timeline, type TimelineClip, type TimelineLayer, type TimelineSplit,
 } from '../api'
 import { useApp } from '../context'
 import { Icon, PlayButton, Spinner } from './ui'
 import { LibraryPicker } from '../pages/Library'
 import { LayerLane, LayerPanel, type BlockStart, type LayerChange } from './TimelineLayers'
+import { PartsLane, SplitMarker, SplitTool, TimelineHistory } from './TimelineSplits'
 
 const stateLabel: Record<string, string> = {
   ready: 'Recorded', stale: 'Out of date', generating: 'Generating', failed: 'Failed', empty: 'Not recorded',
@@ -75,19 +76,27 @@ type Undo = { label: string; run: () => Promise<Greeting> }
 // GreetingTimeline draws the greeting as it is rendered: every block where it
 // lands in the full export, with trimming, gaps and pauses applied. Editors
 // can drag blocks to move them, drop audio files in as clips, cut the ends of
-// any recording, and duplicate, split or remove blocks.
-export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
+// any recording, duplicate, split or remove blocks, split the whole greeting
+// into files, and roll back to earlier versions.
+export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit, revisions, onOpenHistory }: {
   g: Greeting
   canEdit: boolean
   onOpenScript: () => void
   runEdit: (edit: () => Promise<Greeting>) => Promise<Greeting | null>
+  revisions: Revision[] | null
+  onOpenHistory: (r?: Revision) => void
 }) {
   const { fail, toast, player, stop } = useApp()
   const [t, setT] = useState<Timeline | null>(null)
   const [selected, setSelectedBlock] = useState<string | null>(null) // block id
   const [selectedLayer, setSelectedLayerState] = useState<string | null>(null)
-  const setSelected = (id: string | null) => { setSelectedBlock(id); if (id) setSelectedLayerState(null) }
-  const setSelectedLayer = (id: string | null) => { setSelectedLayerState(id); if (id) setSelectedBlock(null) }
+  const [selectedSplit, setSelectedSplitState] = useState<string | null>(null)
+  // One thing at a time: picking a block, a track or a split lets go of the others.
+  const setSelected = (id: string | null) => { setSelectedBlock(id); if (id) { setSelectedLayerState(null); setSelectedSplitState(null) } }
+  const setSelectedLayer = (id: string | null) => { setSelectedLayerState(id); if (id) { setSelectedBlock(null); setSelectedSplitState(null) } }
+  const setSelectedSplit = (id: string | null) => { setSelectedSplitState(id); if (id) { setSelectedBlock(null); setSelectedLayerState(null) } }
+  const [splitting, setSplitting] = useState(false) // clicks split the greeting
+  const [showHistory, setShowHistory] = useState(false)
   const [trackDrop, setTrackDrop] = useState(false) // something dragged over the add-track lane
   const [zoom, setZoom] = useState<number | null>(null) // px per second; null fits the width
   const [width, setWidth] = useState(0)
@@ -193,6 +202,7 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
     setPos(ms)
     setSelected(null)
     setSelectedLayer(null)
+    setSelectedSplit(null)
     if (playing) playFrom(ms)
     else if (audio.current) audio.current.currentTime = ms / 1000
   }
@@ -433,6 +443,48 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
     return act(`Moved ${l.name} ${dir < 0 ? 'up' : 'down'} a track`, () => swap(l.track, l.track + dir), () => () => swap(l.track + dir, l.track))
   }
 
+  // ---- Splitting into files ---------------------------------------------------------------
+
+  const splits = t?.splits ?? []
+  // Where the pointer would split: on a block's edge when it is within 8px of one.
+  const splitMs = (clientX: number) => {
+    const ms = Math.min(total, Math.max(0, msAt(clientX)))
+    let best = ms, off = 8
+    for (const c of real) {
+      for (const edge of [c.start_ms, c.start_ms + c.duration_ms]) {
+        const d = Math.abs(px(edge - ms))
+        if (d < off) { best = edge; off = d }
+      }
+    }
+    return Math.round(best)
+  }
+  // Undo looks a split up by where it is: one put back after a removal has a new id.
+  const splitAt = async (ms: number) => (await api.timeline(g.id)).splits.find((s) => Math.abs(s.at_ms - ms) <= 1)
+  const dropSplitAt = async (ms: number) => {
+    const s = await splitAt(ms)
+    return s ? api.deleteSplit(s.id) : api.greeting(g.id)
+  }
+  const addSplit = (ms: number) => act(`Split into files at ${clock(ms)}`, () => api.addSplit(g.id, Math.round(ms)), () => () => dropSplitAt(Math.round(ms)))
+  const moveSplit = (s: TimelineSplit, ms: number) => act(`Moved a file split to ${clock(ms)}`, () => api.moveSplit(s.id, ms), () => async () => {
+    const now = await splitAt(ms)
+    return now ? api.moveSplit(now.id, s.at_ms) : api.greeting(g.id)
+  })
+  const removeSplit = (s: TimelineSplit) => {
+    setSelectedSplit(null)
+    return act(`Removed the file split at ${clock(s.at_ms)}`, () => api.deleteSplit(s.id), () => () => api.addSplit(g.id, s.at_ms))
+  }
+
+  // ---- Rolling back -------------------------------------------------------------------------
+
+  const rollBack = async (r: Revision) => {
+    let from: Revision | undefined // the version being left, to undo to
+    const next = await act(`Rolled back to version ${r.number}`, async () => {
+      from = (await api.revisions(g.id))[0]
+      return api.restoreTimeline(g.id, r.id)
+    }, () => from ? () => api.restoreTimeline(g.id, from!.id) : null)
+    if (next) { setSelected(null); setSelectedLayer(null); setSelectedSplit(null) }
+  }
+
   const setMix = (lead: number, tail: number) => {
     const before = g.settings
     return act(`Set ${secs(lead)} before and ${secs(tail)} after the voice`,
@@ -590,7 +642,11 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
     const mod = e.metaKey || e.ctrlKey
     if (e.key === ' ' && e.target === e.currentTarget) { e.preventDefault(); toggle(); return }
     if (mod && e.key.toLowerCase() === 'z' && canEdit) { e.preventDefault(); undo(); return }
-    if (e.key === 'Escape') { setSelected(null); setSelectedLayer(null); return }
+    if (e.key === 'Escape') { setSplitting(false); setSelected(null); setSelectedLayer(null); setSelectedSplit(null); return }
+    const cut = splits.find((x) => x.id === selectedSplit)
+    if (cut && canEdit && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); removeSplit(cut); return }
+    // S cuts the selected clip when the playhead is in it, and otherwise the whole greeting.
+    if (e.key.toLowerCase() === 's' && !mod && canEdit && canSplitAt === null && pos > 0) { e.preventDefault(); addSplit(pos); return }
     const lay = layers.find((x) => x.id === selectedLayer)
     if (lay && canEdit && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); removeTrack(lay); return }
     if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !e.altKey) {
@@ -662,6 +718,8 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
   const zi = zoomSteps.findIndex((z) => z >= pps - 0.5)
   const marker = drag?.kind === 'move' ? drag.slot : dropSlot
   const selLayer = layers.find((x) => x.id === selectedLayer) ?? null
+  const selSplit = splits.find((x) => x.id === selectedSplit) ?? null
+  const inFiles = t.parts.length > 1
   const topUndo = pendingDelete ? `Removed ${pendingDelete.label}` : notice
   const canUndo = !!pendingDelete || undos.length > 0
 
@@ -679,6 +737,13 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
         </span>
         <div className="spacer" />
         {canEdit && (
+          <button className={splitting ? 'btn btn-sm btn-primary' : 'btn btn-sm'} aria-pressed={splitting} onClick={() => setSplitting(!splitting)} disabled={busy && !splitting}
+            title="Cut the greeting into separate files, across every track. S splits at the playhead.">
+            <Icon name="scissors" /> {splitting ? 'Done splitting' : 'Split into files'}
+          </button>
+        )}
+        <button className="btn btn-sm btn-ghost" aria-pressed={showHistory} onClick={() => setShowHistory(!showHistory)}><Icon name="history" /> History</button>
+        {canEdit && (
           <button className="btn btn-sm btn-ghost" onClick={undo} disabled={!canUndo || busy} title="Undo (⌘Z)">
             <Icon name="restore" /> Undo
           </button>
@@ -692,6 +757,10 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
 
       {bin}{input}{picker}
 
+      {showHistory && (
+        <TimelineHistory revisions={revisions} canEdit={canEdit} busy={busy} onRestore={rollBack} onOpen={onOpenHistory} onClose={() => setShowHistory(false)} />
+      )}
+
       {!t.complete && (
         <div className="since-bar">
           <Icon name="wave" size={14} />
@@ -702,9 +771,10 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
       )}
 
       <div className="timeline" tabIndex={0} onKeyDown={onKey}
-        aria-label={`Rendered greeting timeline. Space plays or stops; arrow keys pick a block${canEdit ? '; Delete removes it, ⌘D duplicates, Alt+arrows move it, ⌘Z undoes' : ''}.`}>
+        aria-label={`Rendered greeting timeline. Space plays or stops; arrow keys pick a block${canEdit ? '; Delete removes it, ⌘D duplicates, Alt+arrows move it, S splits into files at the playhead, ⌘Z undoes' : ''}.`}>
         <div className="timeline-labels" aria-hidden="true">
           <span className="tl-label tl-label-ruler" />
+          {inFiles && <span className="tl-label">Files</span>}
           <span className="tl-label">Sections</span>
           <span className="tl-label tl-label-voice">Voice</span>
           {layers.map((l) => (
@@ -723,6 +793,7 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
                 <span key={s} className="tl-tick" style={{ left: px(s * 1000) }}>{step < 1 ? `${s.toFixed(2).replace(/0$/, '')}s` : clock(s * 1000).replace(/\.0$/, '')}</span>
               ))}
             </div>
+            {inFiles && <PartsLane parts={t.parts} pps={pps} />}
             <div className="tl-lane tl-sections">
               {t.sections.map((s) => (
                 <div key={s.index} className="tl-section" style={{ left: px(s.start_ms), width: Math.max(2, px(s.duration_ms)) }}
@@ -771,6 +842,11 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
                 </span>
               </div>
             )}
+            {splits.map((s) => (
+              <SplitMarker key={s.id} s={s} pps={pps} at={splitMs} editable={canEdit && !busy} selected={s.id === selectedSplit}
+                onSelect={() => setSelectedSplit(s.id === selectedSplit ? null : s.id)} onMove={(ms) => moveSplit(s, ms)} />
+            ))}
+            {splitting && <SplitTool pps={pps} width={trackWidth} at={splitMs} onSplit={addSplit} />}
             {(playing || pos > 0) && <div className="tl-playhead" style={{ left: px(pos) }} />}
           </div>
         </div>
@@ -790,6 +866,20 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
           lead={t.lead_in_ms} tail={t.tail_ms}
           onChange={changeLayer(selLayer)} onMix={setMix} onTrack={(dir) => moveTrack(selLayer, dir)}
           onRemove={() => removeTrack(selLayer)} onClose={() => setSelectedLayer(null)} />
+      ) : selSplit ? (
+        <article className="section-card tl-detail">
+          <header className="section-head">
+            <span className="clip-icon"><Icon name="scissors" size={14} /></span>
+            <h3>File split at {clock(selSplit.at_ms)}</h3>
+            <span className="muted">{selSplit.cuts ? `${t.parts.find((p) => p.start_ms === selSplit.at_ms)?.name ?? 'A new file'} starts here` : 'Nothing to cut here: move or remove it'}</span>
+            <div className="spacer" />
+            <button className="btn btn-sm" disabled={!t.complete} onClick={() => playFrom(selSplit.at_ms)}><Icon name="play" /> Play from here</button>
+            {canEdit && <button className="btn btn-sm btn-ghost danger" onClick={() => removeSplit(selSplit)} disabled={busy} title="Delete"><Icon name="trash" /> Remove split</button>}
+          </header>
+          <p className="muted small tl-detail-hint">
+            Every track is cut here. Each one fades out before the split and back in after it, using its own fades, and ducks only under the voice in the same file. Export with "At splits" to download the files.
+          </p>
+        </article>
       ) : sel ? (
         <article className="section-card tl-detail">
           <header className="section-head">
@@ -835,7 +925,9 @@ export function GreetingTimeline({ g, canEdit, onOpenScript, runEdit }: {
         </article>
       ) : (
         <p className="muted small tl-hint">
-          {canEdit
+          {splitting
+            ? 'Click the timeline to split it there. It snaps to the edges of blocks. Drag a split by its scissors to move it. Esc stops splitting.'
+            : canEdit
             ? 'Click a block to edit it, or drag it to move it. Drop audio files (or kept clips) onto the track to add them. Click the track to move the playhead.'
             : 'Click a block to see its text and timing. Click the ruler or anywhere on the track to move the playhead.'}
         </p>

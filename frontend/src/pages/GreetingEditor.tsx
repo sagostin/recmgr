@@ -38,7 +38,7 @@ export function GreetingEditor() {
   const base = useRef(0)
   const [conflict, setConflict] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
-  const [split, setSplit] = useState<ExportSplit>('none')
+  const [split, setSplit] = useState<ExportSplit | null>(null) // null: at the timeline's splits if it has any
   const [providers, setProviders] = useState<Provider[]>([])
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState<'idle' | 'pending' | 'saving'>('idle')
@@ -237,6 +237,14 @@ export function GreetingEditor() {
     }
   }
 
+  const restoreTimeline = async (r: Revision) => {
+    if (!window.confirm(`Go back to version ${r.number}? This returns the script, recordings, cuts, tracks and file splits as they were. What you have now stays in the history, so you can switch back.`)) return
+    if (!await runEdit(() => api.restoreTimeline(id, r.id, base.current))) return
+    const revs = await loadRevisions().catch(() => null)
+    showHistory(revs?.[0]?.id)
+    toast(revs?.[0]?.note ?? `Restored the timeline from version ${r.number}`)
+  }
+
   const label = async (r: Revision, text: string) => {
     try {
       const next = await api.labelRevision(id, r.id, text)
@@ -255,6 +263,7 @@ export function GreetingEditor() {
   const audible = s.speech + clips
   const complete = s.speech > 0 && s.ready + s.stale === s.speech
   const v = g.updated_at
+  const files = split === 'part' && !g.splits ? 'none' : split ?? (g.splits ? 'part' : 'none')
 
   return (
     <div className="editor">
@@ -288,22 +297,23 @@ export function GreetingEditor() {
                 <>
                   <div className="menu-head">
                     <div className="segmented" role="radiogroup" aria-label="Files">
-                      {([['none', 'One file'], ['section', 'Per section'], ['block', 'Per block']] as [ExportSplit, string][]).map(([k, label]) => (
-                        <button key={k} role="radio" aria-checked={split === k} className={split === k ? 'is-on' : ''} onClick={() => setSplit(k)}>{label}</button>
+                      {([['none', 'One file'], ...(g.splits ? [['part', 'At splits']] : []), ['section', 'Per section'], ['block', 'Per block']] as [ExportSplit, string][]).map(([k, label]) => (
+                        <button key={k} role="radio" aria-checked={files === k} className={files === k ? 'is-on' : ''} onClick={() => setSplit(k)}>{label}</button>
                       ))}
                     </div>
                     <p className="muted small">
                       {!complete ? 'Record every block to export.'
-                        : split === 'none' ? `Everything joined in order with pauses: ${fmtDuration(s.duration_ms)}.`
-                        : split === 'section' ? `A zip with ${g.sections.length} file${g.sections.length === 1 ? '' : 's'}, one per section, pauses included.`
+                        : files === 'none' ? `Everything joined in order with pauses: ${fmtDuration(s.duration_ms)}.`
+                        : files === 'part' ? `A zip with one file for each part between the timeline's splits (${g.splits} split${g.splits === 1 ? '' : 's'}), music included.`
+                        : files === 'section' ? `A zip with ${g.sections.length} file${g.sections.length === 1 ? '' : 's'}, one per section, pauses included.`
                         : `A zip with ${audible} file${audible === 1 ? '' : 's'}, one per block${clips ? ' and clip' : ''}. Pauses are left out; index.csv lists each file's text.`}
                       {complete && ` Loudness ${g.settings.normalize ? 'normalised' : 'as recorded'}.`}
                     </p>
                   </div>
                   {meta?.formats.map((f) => (
                     <a key={f.ID} role="menuitem" className={complete ? 'menu-item' : 'menu-item is-disabled'} onClick={close}
-                      href={complete ? greetingAudioUrl(g.id, { format: f.ID, v, split }) : undefined} download>
-                      <Icon name="download" /> {f.Label}{split !== 'none' && <span className="muted menu-suffix">.zip</span>}
+                      href={complete ? greetingAudioUrl(g.id, { format: f.ID, v, split: files }) : undefined} download>
+                      <Icon name="download" /> {f.Label}{files !== 'none' && <span className="muted menu-suffix">.zip</span>}
                     </a>
                   ))}
                 </>
@@ -409,13 +419,14 @@ export function GreetingEditor() {
       )}
 
       {tab === 'timeline' ? (
-        <GreetingTimeline g={g} canEdit={canEdit} onOpenScript={() => setParams({})} runEdit={runEdit} />
+        <GreetingTimeline g={g} canEdit={canEdit} onOpenScript={() => setParams({})} runEdit={runEdit}
+          revisions={revisions} onOpenHistory={(r) => showHistory(r?.id)} />
       ) : tab === 'history' ? (
         <HistoryView g={g} revisions={revisions} draft={draft} providers={providers} canEdit={canEdit}
           selected={params.get('v')} compare={params.get('cmp') === 'current' ? 'current' : 'previous'}
           onSelect={(rev) => showHistory(rev, params.get('cmp') === 'current' ? 'current' : 'previous')}
           onCompare={(c) => showHistory(params.get('v') ?? revisions?.[0]?.id, c)}
-          onRestore={restore} onLabel={label} />
+          onRestore={restore} onRestoreTimeline={restoreTimeline} onLabel={label} />
       ) : (
       <div className="editor-body">
         <section className="pane pane-script" aria-label="Script">

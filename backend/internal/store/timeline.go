@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"math"
+	"slices"
 	"strings"
 
 	"recording-manager/internal/audio"
@@ -55,6 +56,16 @@ type Timeline struct {
 	Layers     []TimelineLayer   `json:"layers"`
 	LeadInMs   int               `json:"lead_in_ms"`
 	TailMs     int               `json:"tail_ms"`
+	Splits     []TimelineSplit   `json:"splits"`
+	Parts      []Part            `json:"parts"` // the files it exports to at its splits; one when there are none
+}
+
+// TimelineSplit is a split where it falls. Cuts is false for one that has
+// ended up on top of another or past the end, and so does nothing.
+type TimelineSplit struct {
+	ID   string `json:"id"`
+	AtMs int    `json:"at_ms"`
+	Cuts bool   `json:"cuts"`
 }
 
 // TimelineLayer is a track under the voice as it plays in the mix.
@@ -71,33 +82,46 @@ type TimelineLayer struct {
 	Gain  []float64 `json:"gain"`
 }
 
-// Timeline lays out the whole greeting. Blocks without a recording are placed
+// arrangement is a greeting laid out in time: its voice, tracks and splits.
+type arrangement struct {
+	view   *GreetingView
+	blocks []BlockView
+	raw    []models.Block
+	spans  []audio.Span
+	lead   int
+	total  int
+
+	complete bool // every block has audio
+	layers   []placedLayer
+	splits   []models.Split
+	splitAt  []int // where each of splits falls
+	cuts     []int // and the ones that cut
+}
+
+// arrange lays out the whole greeting. Blocks without a recording are placed
 // with an estimated length so the timing can be judged before generating.
-func (s *Store) Timeline(ctx context.Context, greetingID string) (*Timeline, error) {
+func (s *Store) arrange(ctx context.Context, greetingID string) (*arrangement, error) {
 	v, err := s.GreetingView(ctx, greetingID)
 	if err != nil {
 		return nil, err
 	}
-	var blocks []BlockView
-	var raw []models.Block
+	a := &arrangement{view: v}
 	for _, sec := range v.Sections {
 		for _, b := range sec.Blocks {
-			blocks = append(blocks, b)
-			raw = append(raw, b.Block)
+			a.blocks = append(a.blocks, b)
+			a.raw = append(a.raw, b.Block)
 		}
 	}
-	pcm, _, err := s.blockAudio(ctx, greetingID, raw)
+	pcm, _, err := s.blockAudio(ctx, greetingID, a.raw)
 	if err != nil {
 		return nil, err
 	}
-
-	st := v.Settings.V
-	t := &Timeline{Complete: true, PeakMs: PeakBucketMs, Settings: st, Sections: []TimelineSection{}, Clips: []TimelineClip{}}
-	pieces := make([]audio.Piece, len(blocks))
-	for i, b := range blocks {
+	a.complete = len(a.blocks) > 0
+	pieces := make([]audio.Piece, len(a.blocks))
+	for i, b := range a.blocks {
 		p := piece(b.Block, pcm[b.ID])
 		if b.Kind != script.KindPause && p.PCM == nil {
-			t.Complete = false
+			a.complete = false
 			p.EstMs = estimateSpeechMs(b.Spec.Text, b.Spec.Speed)
 			if b.Kind == script.KindClip {
 				p.EstMs = 1000 // a clip whose file is gone
@@ -105,10 +129,42 @@ func (s *Store) Timeline(ctx context.Context, greetingID string) (*Timeline, err
 		}
 		pieces[i] = p
 	}
+	st := v.Settings.V
+	a.spans = audio.Layout(pieces, st.GapMs, st.TrimSilence)
+	a.lead = max(0, st.LeadInMs)
 
-	spans := audio.Layout(pieces, st.GapMs, st.TrimSilence)
-	lead := max(0, st.LeadInMs)
-	t.LeadInMs, t.TailMs, t.Layers = lead, max(0, st.TailMs), []TimelineLayer{}
+	db := s.db.WithContext(ctx)
+	layers, err := s.layers(db, greetingID)
+	if err != nil {
+		return nil, err
+	}
+	if a.splits, err = s.splits(db, greetingID); err != nil {
+		return nil, err
+	}
+	a.splitAt = splitTimes(a.splits, a.raw, a.spans, a.lead)
+	if a.layers, a.total, a.cuts, err = s.placeLayers(ctx, &v.Greeting, layers, a.splits, a.raw, a.spans); err != nil {
+		return nil, err
+	}
+	if len(a.spans) == 0 && len(a.layers) == 0 {
+		a.total = 0
+	}
+	return a, nil
+}
+
+// Timeline is the greeting's arrangement as the timeline tab draws it.
+func (s *Store) Timeline(ctx context.Context, greetingID string) (*Timeline, error) {
+	a, err := s.arrange(ctx, greetingID)
+	if err != nil {
+		return nil, err
+	}
+	st, blocks, spans, lead := a.view.Settings.V, a.blocks, a.spans, a.lead
+	t := &Timeline{Complete: a.complete, DurationMs: a.total, PeakMs: PeakBucketMs, Settings: st, LeadInMs: lead, TailMs: max(0, st.TailMs),
+		Sections: []TimelineSection{}, Clips: []TimelineClip{}, Layers: []TimelineLayer{}, Splits: []TimelineSplit{},
+		Parts: partsOf(a.cuts, a.total, lead, a.raw, spans)}
+	for i, x := range a.splits {
+		t.Splits = append(t.Splits, TimelineSplit{ID: x.ID, AtMs: a.splitAt[i], Cuts: slices.Contains(a.cuts, a.splitAt[i])})
+	}
+	slices.SortStableFunc(t.Splits, func(x, y TimelineSplit) int { return x.AtMs - y.AtMs })
 	for _, sp := range spans {
 		c := TimelineClip{Kind: sp.Kind, StartMs: lead + sp.StartMs, DurationMs: sp.DurMs}
 		if sp.Piece >= 0 {
@@ -137,45 +193,17 @@ func (s *Store) Timeline(ctx context.Context, greetingID string) (*Timeline, err
 		}
 		sec := &t.Sections[len(t.Sections)-1]
 		sec.DurationMs = c.StartMs + c.DurationMs - sec.StartMs
-		t.DurationMs = c.StartMs + c.DurationMs
 	}
-	t.DurationMs += t.TailMs
-	if len(spans) == 0 {
-		t.DurationMs = 0
-	}
-
-	layers, err := s.layers(s.db.WithContext(ctx), greetingID)
-	if err != nil {
-		return nil, err
-	}
-	placed, total, err := s.placeLayers(ctx, &v.Greeting, layers, raw, spans)
-	if err != nil {
-		return nil, err
-	}
-	if len(placed) > 0 {
-		t.DurationMs = max(t.DurationMs, total)
-	}
-	for _, p := range placed {
+	for _, p := range a.layers {
 		tl := TimelineLayer{Layer: p.Layer, Name: p.Name, StartMs: p.StartMs, DurationMs: p.LengthMs, SourceMs: p.SourceMs, PlayTrimMs: p.TrimMs}
-		m := p.mix()
 		// Peaks show the level before ducking and fades; Gain carries those.
-		tl.Peaks = audio.PeaksOf(unfaded(m), m.Gain, PeakBucketMs)
+		w := p.whole()
+		tl.Peaks = audio.PeaksOf(w.Shape(false), w.Gain, PeakBucketMs)
 		tl.Gain = make([]float64, len(tl.Peaks))
 		for i := range tl.Gain {
-			ms := i*PeakBucketMs + PeakBucketMs/2
-			g := audio.GainAt(p.Envelope, float64(p.StartMs+ms))
-			if p.FadeInMs > 0 && ms < p.FadeInMs {
-				g *= float64(ms) / float64(p.FadeInMs)
-			}
-			if rest := p.LengthMs - ms; p.FadeOutMs > 0 && rest < p.FadeOutMs {
-				g *= max(0, float64(rest)) / float64(p.FadeOutMs)
-			}
-			tl.Gain[i] = math.Round(g*1000) / 1000
+			tl.Gain[i] = math.Round(p.gainAt(p.StartMs+i*PeakBucketMs+PeakBucketMs/2)*1000) / 1000
 		}
 		t.Layers = append(t.Layers, tl)
-	}
-	if len(blocks) == 0 {
-		t.Complete = false
 	}
 	return t, nil
 }
@@ -191,10 +219,4 @@ func estimateSpeechMs(text string, speed float64) int {
 		return 0
 	}
 	return int(float64(words) * 60000 / 155 / speed)
-}
-
-// unfaded is a layer's audio without its fades, to draw its level from.
-func unfaded(l audio.Layer) []float64 {
-	l.FadeInMs, l.FadeOutMs = 0, 0
-	return l.Shape(false)
 }

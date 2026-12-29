@@ -37,11 +37,18 @@ func snapshot(g *models.Greeting) models.Revision {
 	return r
 }
 
-// sameContent reports whether two revisions hold the same greeting state.
+func sameJSON(a, b any) bool {
+	x, _ := json.Marshal(a)
+	y, _ := json.Marshal(b)
+	return string(x) == string(y)
+}
+
+// sameContent reports whether two revisions hold the same greeting state,
+// whichever recordings were in use.
 func sameContent(a, b *models.Revision) bool {
-	j := func(v any) string { s, _ := json.Marshal(v); return string(s) }
 	return a.Name == b.Name && a.Script == b.Script && a.Provider == b.Provider && a.Voice == b.Voice &&
-		j(a.Settings.V) == j(b.Settings.V) && j(a.Variables.V) == j(b.Variables.V) && j(a.Tags.V) == j(b.Tags.V)
+		sameJSON(a.Settings.V, b.Settings.V) && sameJSON(a.Variables.V, b.Variables.V) && sameJSON(a.Tags.V, b.Tags.V) &&
+		sameJSON(plainTimeline(a.Timeline.V, false), plainTimeline(b.Timeline.V, false))
 }
 
 func lastRevision(tx *gorm.DB, greetingID string, before int) (models.Revision, error) {
@@ -59,11 +66,19 @@ func lastRevision(tx *gorm.DB, greetingID string, before int) (models.Revision, 
 //
 //   - edit: skipped when nothing changed; folded into the previous edit by the
 //     same person if it was recent and unnamed; dropped if the edits undid it.
+//   - timeline: the same, but only folded into the last one when it is the same
+//     change again (note says which), so each step can be rolled back to.
 //   - generate: a checkpoint of what was recorded; repeat generations of the
 //     same text by the same person fold together.
 func (s *Store) record(tx *gorm.DB, g *models.Greeting, kind, note string, generated []string, userID string) error {
 	snap := snapshot(g)
 	snap.Kind, snap.Note, snap.CreatedBy = kind, note, &userID
+	state, err := timelineState(tx, g.ID)
+	if err != nil {
+		return err
+	}
+	snap.Timeline.V = state
+	editing := kind == models.RevEdit || kind == models.RevTimeline
 	if kind == models.RevGenerate {
 		snap.Takes = len(generated)
 		snap.Generated.V = capTexts(generated)
@@ -74,22 +89,28 @@ func (s *Store) record(tx *gorm.DB, g *models.Greeting, kind, note string, gener
 	}
 	now := time.Now()
 	if last.ID != "" {
-		if kind == models.RevEdit && sameContent(&last, &snap) {
-			return nil
+		if editing && sameContent(&last, &snap) {
+			return syncTimeline(tx, g.ID)
 		}
 		mine := last.CreatedBy != nil && *last.CreatedBy == userID
 		recent := now.Sub(last.UpdatedAt) < mergeWindow && now.Sub(last.CreatedAt) < mergeSpan
-		if last.Kind == kind && mine && recent && last.Label == "" && (kind == models.RevEdit || (kind == models.RevGenerate && sameContent(&last, &snap))) {
+		if last.Kind == kind && mine && recent && last.Label == "" && (editing || (kind == models.RevGenerate && sameContent(&last, &snap))) {
 			prev, err := lastRevision(tx, g.ID, last.Number)
 			if err != nil {
 				return err
 			}
-			if kind == models.RevEdit && prev.ID != "" && sameContent(&prev, &snap) {
+			if editing && prev.ID != "" && sameContent(&prev, &snap) {
 				// The edits since prev were all undone.
-				return tx.Delete(&last).Error
+				if err := tx.Delete(&last).Error; err != nil {
+					return err
+				}
+				return syncTimeline(tx, g.ID)
 			}
-			fields := map[string]any{"updated_at": now}
-			if kind == models.RevEdit {
+			if kind == models.RevTimeline && last.Note != note {
+				return s.addRevision(tx, &snap, &last)
+			}
+			fields := map[string]any{"updated_at": now, "timeline": snap.Timeline}
+			if editing {
 				fields["saves"] = last.Saves + 1
 				fields["name"], fields["script"], fields["provider"], fields["voice"] = snap.Name, snap.Script, snap.Provider, snap.Voice
 				fields["settings"], fields["variables"], fields["tags"] = snap.Settings, snap.Variables, snap.Tags
@@ -104,11 +125,15 @@ func (s *Store) record(tx *gorm.DB, g *models.Greeting, kind, note string, gener
 			return tx.Model(&last).Updates(fields).Error
 		}
 	}
+	return s.addRevision(tx, &snap, &last)
+}
+
+func (s *Store) addRevision(tx *gorm.DB, snap, last *models.Revision) error {
 	snap.ID = uuid.NewString()
 	snap.Number = last.Number + 1
 	snap.Saves = 1
 	snap.Added, snap.Removed = diffStats(last.Script, snap.Script)
-	return tx.Create(&snap).Error
+	return tx.Create(snap).Error
 }
 
 func capTexts(t []string) []string {

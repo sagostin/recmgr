@@ -1,7 +1,8 @@
-import { useRef, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 
-// A textarea with a syntax-highlighted layer behind it. Both share font metrics,
-// padding and scroll position so the colours line up with the text.
+// A textarea with a syntax-highlighted layer behind it. Both sit in the same
+// grid cell of one scroller: the layer's text sets the height and the textarea
+// fills it, so neither scrolls on its own and both always wrap at the same width.
 
 const tagRe = /(\[[^\]\n]*\]|\{\{[^}\n]*\}\})/g
 const directiveRe = /^\[\s*(voice|provider|speed|style)\b/i
@@ -38,36 +39,32 @@ export function ScriptEditor({ value, onChange, onSave, placeholder, minRows = 1
   minRows?: number
   readOnly?: boolean
 }) {
-  const back = useRef<HTMLPreElement>(null)
   const lines = value.split('\n')
   return (
     <div className="script-editor" style={{ minHeight: `calc(${minRows} * 1.6em + 24px)` }}>
-      <pre className="script-layer" ref={back} aria-hidden="true">
-        {lines.map((l, i) => (
-          <span key={i}>{highlightLine(l, i)}{'\n'}</span>
-        ))}
-        {' '}
-      </pre>
-      <textarea
-        className="script-input"
-        value={value}
-        readOnly={readOnly}
-        spellCheck
-        placeholder={placeholder}
-        onChange={(e) => onChange(e.target.value)}
-        onScroll={(e) => {
-          if (back.current) {
-            back.current.scrollTop = e.currentTarget.scrollTop
-            back.current.scrollLeft = e.currentTarget.scrollLeft
-          }
-        }}
-        onKeyDown={(e) => {
-          if ((e.metaKey || e.ctrlKey) && e.key === 's') {
-            e.preventDefault()
-            onSave?.()
-          }
-        }}
-      />
+      <div className="script-scroll">
+        <pre className="script-layer" aria-hidden="true">
+          {lines.map((l, i) => (
+            <span key={i}>{highlightLine(l, i)}{i < lines.length - 1 && '\n'}</span>
+          ))}
+          {/* Gives a last empty line its height. */}
+          {'\u200b'}
+        </pre>
+        <textarea
+          className="script-input"
+          value={value}
+          readOnly={readOnly}
+          spellCheck
+          placeholder={placeholder}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+              e.preventDefault()
+              onSave?.()
+            }
+          }}
+        />
+      </div>
     </div>
   )
 }

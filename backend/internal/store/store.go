@@ -239,6 +239,7 @@ type GreetingView struct {
 	UpdatedByName string        `json:"updated_by_name"`
 	Sections      []SectionView `json:"sections"`
 	Summary       Summary       `json:"summary"`
+	Splits        int           `json:"splits"` // points it is cut into files at
 	// SpokenVariables says how the voice reads each variable value that a pronunciation changes.
 	SpokenVariables map[string]string `json:"spoken_variables"`
 }
@@ -283,6 +284,10 @@ func (s *Store) GreetingView(ctx context.Context, id string) (*GreetingView, err
 	if err != nil {
 		return nil, err
 	}
+	var splits int64
+	if err := s.db.WithContext(ctx).Model(&models.Split{}).Where("greeting_id = ?", id).Count(&splits).Error; err != nil {
+		return nil, err
+	}
 	names := s.userNames(ctx)
 	for i := range takes {
 		takes[i].CreatedByName = nameOf(names, takes[i].CreatedBy)
@@ -291,7 +296,7 @@ func (s *Store) GreetingView(ctx context.Context, id string) (*GreetingView, err
 	for _, t := range takes {
 		byBlock[t.BlockID] = append(byBlock[t.BlockID], t)
 	}
-	v := &GreetingView{Greeting: *g, Sections: []SectionView{},
+	v := &GreetingView{Greeting: *g, Sections: []SectionView{}, Splits: int(splits),
 		CreatedByName: nameOf(names, g.CreatedBy), UpdatedByName: nameOf(names, g.UpdatedBy),
 		SpokenVariables: spokenVariables(g.Variables.V, pr)}
 	if g.CustomerID != nil {
@@ -438,9 +443,9 @@ func (s *Store) ListGreetings(ctx context.Context, f GreetingFilter) ([]Greeting
 	customerID, tag := f.CustomerID, f.Tag
 	q := s.db.WithContext(ctx).Table("greetings g").
 		Select(`g.id, g.customer_id, COALESCE(c.name, '') AS customer_name, g.project_id, COALESCE(p.name, '') AS project_name, g.name, g.tags, g.provider, g.voice, g.updated_at, COALESCE(u.name, '') AS updated_by_name,
-			(SELECT count(*) FROM blocks b WHERE b.greeting_id = g.id AND b.kind = 'speech') AS speech_blocks,
-			(SELECT count(*) FROM blocks b WHERE b.greeting_id = g.id AND b.kind = 'speech' AND b.current_take_id IS NOT NULL) AS recorded,
-			(SELECT count(*) FROM takes t JOIN blocks b ON b.id = t.block_id WHERE b.greeting_id = g.id AND t.status IN ('pending','processing')) AS generating`).
+			(SELECT count(*) FROM blocks b WHERE b.greeting_id = g.id AND b.deleted_at IS NULL AND b.kind = 'speech') AS speech_blocks,
+			(SELECT count(*) FROM blocks b WHERE b.greeting_id = g.id AND b.deleted_at IS NULL AND b.kind = 'speech' AND b.current_take_id IS NOT NULL) AS recorded,
+			(SELECT count(*) FROM takes t JOIN blocks b ON b.id = t.block_id WHERE b.greeting_id = g.id AND b.deleted_at IS NULL AND t.status IN ('pending','processing')) AS generating`).
 		Joins("LEFT JOIN customers c ON c.id = g.customer_id").
 		Joins("LEFT JOIN projects p ON p.id = g.project_id").
 		Joins("LEFT JOIN users u ON u.id = g.updated_by").
@@ -555,6 +560,7 @@ func (s *Store) UpdateGreeting(ctx context.Context, id string, in GreetingInput,
 			return notFound(err, "greeting")
 		}
 		scriptChanged := in.Script != nil && *in.Script != g.Script
+		before := g.Settings.V
 		if scriptChanged && in.BaseVersion != nil && *in.BaseVersion != g.Version {
 			return &ConflictError{Version: g.Version, UpdatedByName: nameOf(s.userNames(ctx), g.UpdatedBy)}
 		}
@@ -573,6 +579,12 @@ func (s *Store) UpdateGreeting(ctx context.Context, id string, in GreetingInput,
 			if err := s.saveScript(tx, &g, *in.Script, scriptChanged, userID); err != nil {
 				return err
 			}
+		}
+		// The time around the voice is set on the timeline.
+		after := g.Settings.V
+		after.LeadInMs, after.TailMs = before.LeadInMs, before.TailMs
+		if !scriptChanged && g.Settings.V != before && after == before {
+			return s.record(tx, &g, models.RevTimeline, "Changed the time around the voice", nil, userID)
 		}
 		return s.record(tx, &g, models.RevEdit, "", nil, userID)
 	})
@@ -643,10 +655,8 @@ func (s *Store) saveScript(tx *gorm.DB, g *models.Greeting, src string, bump boo
 			drop = append(drop, existing[i].ID)
 		}
 	}
-	if len(drop) > 0 {
-		if err := tx.Delete(&models.Block{}, "id IN ?", drop).Error; err != nil {
-			return err
-		}
+	if err := dropBlocks(tx, g.ID, drop); err != nil {
+		return err
 	}
 	for _, p := range plan {
 		fields := map[string]any{
@@ -723,6 +733,9 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 		}
 		b := secs[si].Blocks[bi]
 		var copied *models.Block // a new block that takes a copy of b's recording
+		// How the history describes it. Changes to the words fold into other
+		// saves; what is done to the timeline gets an entry of its own.
+		kind, note, name := models.RevEdit, "", blockName(b)
 
 		if e.Text != nil {
 			b.Text = strings.TrimSpace(*e.Text)
@@ -760,10 +773,15 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 			if e.TrimEndMs != nil {
 				b.TrimEndMs = max(0, *e.TrimEndMs)
 			}
+			kind, note = models.RevTimeline, "Cut "+name
+			if b.TrimStartMs+b.TrimEndMs == 0 {
+				note = "Undid the cuts in " + name
+			}
 		}
 
 		switch {
 		case e.Delete:
+			kind, note = models.RevTimeline, "Removed "+name
 			secs[si].Blocks = append(secs[si].Blocks[:bi], secs[si].Blocks[bi+1:]...)
 		case e.InsertKind == script.KindPause:
 			insertAt(&secs[si], bi+1, &models.Block{Kind: script.KindPause, PauseMs: script.DefaultPauseMs})
@@ -774,6 +792,7 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 			}
 			insertAt(&secs[si], bi+1, &models.Block{Kind: script.KindSpeech, Text: text})
 		case e.Duplicate:
+			kind, note = models.RevTimeline, "Duplicated "+name
 			c := *b
 			c.ID, c.CurrentTakeID, c.CreatedAt = "", nil, time.Time{}
 			insertAt(&secs[si], bi+1, &c)
@@ -782,6 +801,7 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 			if e.Move.BlockID == blockID {
 				break
 			}
+			kind, note = models.RevTimeline, "Moved "+name
 			secs[si].Blocks = append(secs[si].Blocks[:bi], secs[si].Blocks[bi+1:]...)
 			place(&secs, b, *e.Move)
 		case e.SplitAtMs != nil:
@@ -801,6 +821,7 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 			if at < audio.MinCutMs || at > plays-audio.MinCutMs {
 				return fmt.Errorf("%w: split somewhere inside the clip", ErrInvalid)
 			}
+			kind, note = models.RevTimeline, "Split "+name+" in two"
 			second := *b
 			second.ID, second.CreatedAt = "", time.Time{}
 			second.TrimStartMs = b.TrimStartMs + at
@@ -808,8 +829,7 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 			insertAt(&secs[si], bi+1, &second)
 		}
 
-		changed, err := s.writeSections(tx, &g, secs, userID)
-		if err != nil {
+		if _, err := s.writeSections(tx, &g, secs, userID); err != nil {
 			return err
 		}
 		if copied != nil {
@@ -817,10 +837,7 @@ func (s *Store) EditBlock(ctx context.Context, blockID string, e BlockEdit, user
 				return err
 			}
 		}
-		if !changed {
-			return nil // only cuts changed: they aren't part of the script's history
-		}
-		return s.record(tx, &g, models.RevEdit, "", nil, userID)
+		return s.record(tx, &g, kind, note, nil, userID)
 	})
 	return greetingID, err
 }
@@ -977,12 +994,16 @@ func (s *Store) BlockGreetingID(ctx context.Context, blockID string) (string, er
 }
 
 func (s *Store) SetCurrentTake(ctx context.Context, blockID, takeID string) error {
-	res := s.db.WithContext(ctx).Exec(`UPDATE blocks SET current_take_id = ?, trim_start_ms = 0, trim_end_ms = 0 WHERE id = ?
-		AND EXISTS (SELECT 1 FROM takes WHERE id = ? AND block_id = ? AND status = 'ready')`, takeID, blockID, takeID, blockID)
-	if res.Error == nil && res.RowsAffected == 0 {
-		return fmt.Errorf("%w: take is not a finished recording of this block", ErrInvalid)
-	}
-	return res.Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return syncBlockTimeline(tx, blockID, func() error {
+			res := tx.Exec(`UPDATE blocks SET current_take_id = ?, trim_start_ms = 0, trim_end_ms = 0 WHERE id = ? AND deleted_at IS NULL
+				AND EXISTS (SELECT 1 FROM takes WHERE id = ? AND block_id = ? AND status = 'ready')`, takeID, blockID, takeID, blockID)
+			if res.Error == nil && res.RowsAffected == 0 {
+				return fmt.Errorf("%w: take is not a finished recording of this block", ErrInvalid)
+			}
+			return res.Error
+		})
+	})
 }
 
 func (s *Store) DeleteTake(ctx context.Context, takeID string) error {
@@ -996,18 +1017,22 @@ func (s *Store) AddUploadedTake(ctx context.Context, blockID, filename string, p
 		if err := tx.First(&b, "id = ?", blockID).Error; err != nil {
 			return notFound(err, "block")
 		}
-		now := time.Now()
-		t := models.Take{ID: uuid.NewString(), BlockID: blockID, Status: models.TakeReady, Provider: "upload", CreatedBy: &userID,
-			Voice: filename, Text: b.Text, Speed: 1, SpecHash: "upload", DurationMs: audio.DurationMs(pcm),
-			TrimmedMs: audio.DurationMs(audio.Trim(pcm)), FinishedAt: &now}
-		if err := tx.Create(&t).Error; err != nil {
-			return err
-		}
-		if err := tx.Create(&models.TakeAudio{TakeID: t.ID, PCM: pcm}).Error; err != nil {
-			return err
-		}
-		return tx.Model(&b).Updates(map[string]any{"current_take_id": t.ID, "trim_start_ms": 0, "trim_end_ms": 0}).Error
+		return syncBlockTimeline(tx, blockID, func() error { return addUpload(tx, &b, filename, pcm, userID) })
 	})
+}
+
+func addUpload(tx *gorm.DB, b *models.Block, filename string, pcm []byte, userID string) error {
+	now := time.Now()
+	t := models.Take{ID: uuid.NewString(), BlockID: b.ID, Status: models.TakeReady, Provider: "upload", CreatedBy: &userID,
+		Voice: filename, Text: b.Text, Speed: 1, SpecHash: "upload", DurationMs: audio.DurationMs(pcm),
+		TrimmedMs: audio.DurationMs(audio.Trim(pcm)), FinishedAt: &now}
+	if err := tx.Create(&t).Error; err != nil {
+		return err
+	}
+	if err := tx.Create(&models.TakeAudio{TakeID: t.ID, PCM: pcm}).Error; err != nil {
+		return err
+	}
+	return tx.Model(b).Updates(map[string]any{"current_take_id": t.ID, "trim_start_ms": 0, "trim_end_ms": 0}).Error
 }
 
 func (s *Store) TakePCM(ctx context.Context, takeID string) ([]byte, error) {
@@ -1036,20 +1061,24 @@ func (s *Store) ClaimTake(ctx context.Context) (*models.Take, error) {
 
 func (s *Store) CompleteTake(ctx context.Context, t *models.Take, pcm []byte) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&models.TakeAudio{TakeID: t.ID, PCM: pcm}).Error; err != nil {
-			return err
-		}
-		now := time.Now()
-		if err := tx.Model(&models.Take{}).Where("id = ?", t.ID).Updates(map[string]any{
-			"status": models.TakeReady, "duration_ms": audio.DurationMs(pcm), "trimmed_ms": audio.DurationMs(audio.Trim(pcm)), "finished_at": now, "error": "",
-		}).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&models.Block{}).Where("id = ?", t.BlockID).Updates(map[string]any{"current_take_id": t.ID, "trim_start_ms": 0, "trim_end_ms": 0}).Error; err != nil {
-			return err
-		}
-		return tx.Exec(`UPDATE greetings SET updated_at = now() WHERE id = (SELECT greeting_id FROM blocks WHERE id = ?)`, t.BlockID).Error
+		return syncBlockTimeline(tx, t.BlockID, func() error { return completeTake(tx, t, pcm) })
 	})
+}
+
+func completeTake(tx *gorm.DB, t *models.Take, pcm []byte) error {
+	if err := tx.Create(&models.TakeAudio{TakeID: t.ID, PCM: pcm}).Error; err != nil {
+		return err
+	}
+	now := time.Now()
+	if err := tx.Model(&models.Take{}).Where("id = ?", t.ID).Updates(map[string]any{
+		"status": models.TakeReady, "duration_ms": audio.DurationMs(pcm), "trimmed_ms": audio.DurationMs(audio.Trim(pcm)), "finished_at": now, "error": "",
+	}).Error; err != nil {
+		return err
+	}
+	if err := tx.Model(&models.Block{}).Where("id = ?", t.BlockID).Updates(map[string]any{"current_take_id": t.ID, "trim_start_ms": 0, "trim_end_ms": 0}).Error; err != nil {
+		return err
+	}
+	return tx.Exec(`UPDATE greetings SET updated_at = now() WHERE id = (SELECT greeting_id FROM blocks WHERE id = ?)`, t.BlockID).Error
 }
 
 func (s *Store) FailTake(ctx context.Context, id string, cause error) error {
@@ -1104,7 +1133,11 @@ func (s *Store) Assemble(ctx context.Context, greetingID string, section int) ([
 		return voice, st, nil
 	}
 	spans := audio.Layout(pieces, st.GapMs, st.TrimSilence)
-	placed, _, err := s.placeLayers(ctx, g, layers, blocks, spans)
+	splits, err := s.splits(s.db.WithContext(ctx), greetingID)
+	if err != nil {
+		return nil, st, err
+	}
+	placed, _, _, err := s.placeLayers(ctx, g, layers, splits, blocks, spans)
 	if err != nil {
 		return nil, st, err
 	}

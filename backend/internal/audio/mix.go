@@ -76,6 +76,7 @@ type Layer struct {
 	StartMs     int    // where it starts in the mix
 	TrimStartMs int    // skipped from the start of the file
 	LengthMs    int    // how long it plays
+	PhaseMs     int    // how far into its playing it already is, when this is a later part of a split layer
 	Loop        bool   // repeat the file (from TrimStartMs) to fill LengthMs
 	Gain        float64
 	FadeInMs    int
@@ -98,12 +99,14 @@ func (l Layer) Shape(duck bool) []float64 {
 	}
 	fin, fout := l.FadeInMs*SampleRate/1000, l.FadeOutMs*SampleRate/1000
 	seam := loopFadeMs * SampleRate / 1000
-	looping := l.Loop && n > period
+	phase := max(0, l.PhaseMs*SampleRate/1000)
+	looping := l.Loop && phase+n > period
 	for j := 0; j < n; j++ {
-		p := j
+		q := phase + j // samples since the layer first started
+		p := q
 		if l.Loop {
-			p = j % period
-		} else if j >= period {
+			p = q % period
+		} else if q >= period {
 			break
 		}
 		v := float64(int16(binary.LittleEndian.Uint16(l.PCM[(skip+p)*2:])))
@@ -115,10 +118,10 @@ func (l Layer) Shape(duck bool) []float64 {
 			g *= float64(n-j) / float64(fout)
 		}
 		if looping && period > 2*seam {
-			if j >= period && p < seam {
+			if q >= period && p < seam {
 				g *= float64(p) / float64(seam)
 			}
-			if j+period-p < n && period-p < seam {
+			if q+period-p < phase+n && period-p < seam {
 				g *= float64(period-p) / float64(seam)
 			}
 		}

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // JSONB stores any JSON-serialisable value in a Postgres jsonb column.
@@ -163,6 +165,7 @@ type Greeting struct {
 	Blocks    []Block    `gorm:"constraint:OnDelete:CASCADE" json:"-"`
 	Revisions []Revision `gorm:"constraint:OnDelete:CASCADE" json:"-"`
 	Files     []File     `gorm:"constraint:OnDelete:CASCADE" json:"-"`
+	Splits    []Split    `gorm:"constraint:OnDelete:CASCADE" json:"-"`
 
 	Pronunciations []Pronunciation `gorm:"constraint:OnDelete:CASCADE" json:"-"`
 }
@@ -198,6 +201,7 @@ type FileUses struct {
 const (
 	RevCreated  = "created"
 	RevEdit     = "edit"
+	RevTimeline = "timeline" // an edit made to the timeline: a block moved, a cut, a track, a split
 	RevGenerate = "generate"
 	RevRestore  = "restore"
 	RevBaseline = "baseline" // history began after the greeting already existed
@@ -225,31 +229,59 @@ type Revision struct {
 	Saves      int                      `gorm:"not null;default:1" json:"saves"`        // saves folded into this revision
 	Takes      int                      `gorm:"not null;default:0" json:"takes"`        // generate: recordings queued
 	Generated  JSONB[[]string]          `gorm:"not null;default:'[]'" json:"generated"` // generate: the blocks' text
-	CreatedBy  *string                  `gorm:"type:uuid" json:"created_by"`
-	CreatedAt  time.Time                `json:"created_at"`
-	UpdatedAt  time.Time                `json:"updated_at"`
+	// Timeline is what the script doesn't hold. The latest revision's follows the
+	// greeting as recordings finish; nil for revisions made before it was kept.
+	Timeline  JSONB[*TimelineState] `gorm:"not null;default:'null'" json:"timeline"`
+	CreatedBy *string               `gorm:"type:uuid" json:"created_by"`
+	CreatedAt time.Time             `json:"created_at"`
+	UpdatedAt time.Time             `json:"updated_at"`
 	// CreatedByName is filled in for API responses; not a column.
 	CreatedByName string `gorm:"-" json:"created_by_name"`
 }
 
+// TimelineState is the timeline as a revision saw it. Blocks are in script
+// order, one for each block the revision's script parses to.
+type TimelineState struct {
+	Blocks []BlockState `json:"blocks"`
+	Layers []LayerState `json:"layers"`
+	Splits []Split      `json:"splits"`
+}
+
+// BlockState is which block stood in a place, its recording and its cuts.
+type BlockState struct {
+	ID          string  `json:"id"`
+	TakeID      *string `json:"take_id,omitempty"`
+	TrimStartMs int     `json:"trim_start_ms,omitempty"`
+	TrimEndMs   int     `json:"trim_end_ms,omitempty"`
+}
+
+// LayerState is a track and the name its file had.
+type LayerState struct {
+	Layer
+	Name string `json:"name"`
+}
+
+// Block is one piece of a greeting. Blocks taken out of the script are only
+// marked deleted, so their recordings are there when a revision is brought back.
 type Block struct {
-	ID            string    `gorm:"type:uuid;primaryKey" json:"id"`
-	GreetingID    string    `gorm:"type:uuid;not null;index:blocks_order_idx,priority:1" json:"greeting_id"`
-	SectionIndex  int       `gorm:"not null;index:blocks_order_idx,priority:2" json:"section_index"`
-	SectionTitle  string    `gorm:"not null;default:''" json:"section_title"`
-	Position      int       `gorm:"not null;index:blocks_order_idx,priority:3" json:"position"`
-	Kind          string    `gorm:"not null" json:"kind"` // speech | pause | clip (checked in code)
-	Text          string    `gorm:"not null;default:''" json:"text"`
-	PauseMs       int       `gorm:"not null;default:0" json:"pause_ms"`
-	Provider      string    `gorm:"not null;default:''" json:"provider"`
-	Voice         string    `gorm:"not null;default:''" json:"voice"`
-	Speed         *float64  `json:"speed"`
-	Style         string    `gorm:"not null;default:''" json:"style"`
-	CurrentTakeID *string   `gorm:"type:uuid" json:"current_take_id"`
-	TrimStartMs   int       `gorm:"not null;default:0" json:"trim_start_ms"` // cut from the start on the timeline; not in the script
-	TrimEndMs     int       `gorm:"not null;default:0" json:"trim_end_ms"`   // cut from the end; a new recording starts uncut
-	CreatedAt     time.Time `json:"created_at"`
-	Takes         []Take    `gorm:"constraint:OnDelete:CASCADE" json:"-"`
+	ID            string         `gorm:"type:uuid;primaryKey" json:"id"`
+	GreetingID    string         `gorm:"type:uuid;not null;index:blocks_order_idx,priority:1" json:"greeting_id"`
+	SectionIndex  int            `gorm:"not null;index:blocks_order_idx,priority:2" json:"section_index"`
+	SectionTitle  string         `gorm:"not null;default:''" json:"section_title"`
+	Position      int            `gorm:"not null;index:blocks_order_idx,priority:3" json:"position"`
+	Kind          string         `gorm:"not null" json:"kind"` // speech | pause | clip (checked in code)
+	Text          string         `gorm:"not null;default:''" json:"text"`
+	PauseMs       int            `gorm:"not null;default:0" json:"pause_ms"`
+	Provider      string         `gorm:"not null;default:''" json:"provider"`
+	Voice         string         `gorm:"not null;default:''" json:"voice"`
+	Speed         *float64       `json:"speed"`
+	Style         string         `gorm:"not null;default:''" json:"style"`
+	CurrentTakeID *string        `gorm:"type:uuid" json:"current_take_id"`
+	TrimStartMs   int            `gorm:"not null;default:0" json:"trim_start_ms"` // cut from the start on the timeline; not in the script
+	TrimEndMs     int            `gorm:"not null;default:0" json:"trim_end_ms"`   // cut from the end; a new recording starts uncut
+	CreatedAt     time.Time      `json:"created_at"`
+	Takes         []Take         `gorm:"constraint:OnDelete:CASCADE" json:"-"`
+	DeletedAt     gorm.DeletedAt `gorm:"index" json:"-"`
 }
 
 const (
@@ -314,6 +346,20 @@ type Layer struct {
 	Muted         bool      `gorm:"not null;default:false" json:"muted"`
 	CreatedAt     time.Time `json:"created_at"`
 	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// Split is a point where the greeting is cut into separate files, across the
+// voice and every track. It is pinned to a block, so it keeps its place when
+// the audio before it changes length.
+type Split struct {
+	ID            string  `gorm:"type:uuid;primaryKey" json:"id"`
+	GreetingID    string  `gorm:"type:uuid;not null;index" json:"greeting_id"`
+	AnchorBlockID *string `gorm:"type:uuid" json:"anchor_block_id"`
+	AnchorBlock   *Block  `gorm:"constraint:OnDelete:SET NULL" json:"-"`
+	// OffsetMs is from the block's start, or from its end when FromEnd is set.
+	OffsetMs  int       `gorm:"not null;default:0" json:"offset_ms"`
+	FromEnd   bool      `gorm:"not null;default:false" json:"from_end"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // FileAudio is a kept file decoded to internal PCM, made the first time the
@@ -534,7 +580,7 @@ type RequestComment struct {
 }
 
 func All() []any {
-	return []any{&User{}, &Session{}, &Customer{}, &Pronunciation{}, &WritingRule{}, &Provider{}, &Project{}, &Greeting{}, &Block{}, &Take{}, &TakeAudio{}, &Revision{}, &File{}, &FileAudio{}, &Layer{},
+	return []any{&User{}, &Session{}, &Customer{}, &Pronunciation{}, &WritingRule{}, &Provider{}, &Project{}, &Greeting{}, &Block{}, &Take{}, &TakeAudio{}, &Revision{}, &File{}, &FileAudio{}, &Layer{}, &Split{},
 		&ShareLink{}, &ChangeRequest{}, &RequestComment{}, &Review{}, &Snapshot{}, &SnapshotAudio{}, &VoiceSample{}, &LibraryAsset{}}
 }
 

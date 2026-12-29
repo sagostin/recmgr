@@ -75,3 +75,21 @@ func TestShapeFadesAndTrim(t *testing.T) {
 		t.Fatal("trimmed, unlooped layer should stop when the file ends")
 	}
 }
+
+// A looping layer shaped in two pieces is the same audio as in one.
+func TestShapePhaseContinuesLoop(t *testing.T) {
+	l := Layer{PCM: tone(700, 9000), TrimStartMs: 100, LengthMs: 2000, Loop: true}
+	whole := l.Shape(false)
+	a, b := l, l
+	a.LengthMs = 850
+	b.LengthMs, b.PhaseMs = 1150, 850
+	joined := append(a.Shape(false), b.Shape(false)...)
+	if len(joined) != len(whole) {
+		t.Fatalf("lengths %d and %d", len(joined), len(whole))
+	}
+	for i := range whole {
+		if joined[i] != whole[i] {
+			t.Fatalf("sample %d: %v, want %v", i, joined[i], whole[i])
+		}
+	}
+}

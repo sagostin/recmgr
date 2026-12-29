@@ -262,7 +262,14 @@ export type Timeline = {
   layers: TimelineLayer[]
   lead_in_ms: number
   tail_ms: number
+  splits: TimelineSplit[] // in order
+  parts: TimelinePart[] // the files it exports to at its splits; one when there are none
 }
+
+// A point where the greeting is cut into separate files, across every track.
+// cuts is false when it falls on another split or past the end, and does nothing.
+export type TimelineSplit = { id: string; at_ms: number; cuts: boolean }
+export type TimelinePart = { name: string; start_ms: number; duration_ms: number }
 
 // A kept file on a track under the voice, with its ducking and fades.
 export type Layer = {
@@ -332,6 +339,7 @@ export type Greeting = {
   updated_at: string
   sections: Section[]
   summary: Summary
+  splits: number // points it is cut into files at
 }
 
 export type GreetingListItem = {
@@ -355,7 +363,7 @@ export type GreetingInput = Partial<Pick<Greeting, 'customer_id' | 'project_id' 
   base_version?: number
 }
 
-export type RevisionKind = 'created' | 'edit' | 'generate' | 'restore' | 'baseline'
+export type RevisionKind = 'created' | 'edit' | 'timeline' | 'generate' | 'restore' | 'baseline'
 
 // A saved snapshot of a greeting. Back-to-back saves by one person are folded
 // into one revision; every generation leaves a checkpoint.
@@ -378,10 +386,18 @@ export type Revision = {
   saves: number
   takes: number
   generated: string[]
+  timeline: TimelineState | null // null: from before the history kept timelines
   created_by: string | null
   created_by_name: string
   created_at: string
   updated_at: string
+}
+
+// What a version keeps of the timeline beyond its script.
+export type TimelineState = {
+  blocks: { id: string; take_id?: string; trim_start_ms?: number; trim_end_ms?: number }[]
+  layers: (Layer & { name: string })[]
+  splits: { id: string; anchor_block_id: string | null; offset_ms: number; from_end: boolean }[]
 }
 
 // An instruction the AI writer follows so voices read scripts well. providers empty: every voice.
@@ -756,6 +772,9 @@ export const api = {
   revisions: (id: string) => req<Revision[]>('GET', `/greetings/${id}/revisions`),
   restoreRevision: (id: string, rev: string, base_version?: number) =>
     req<Greeting>('POST', `/greetings/${id}/revisions/${rev}/restore`, { base_version }),
+  // Everything on the timeline as that version had it, not just the script.
+  restoreTimeline: (id: string, rev: string, base_version?: number) =>
+    req<Greeting>('POST', `/greetings/${id}/revisions/${rev}/restore`, { base_version, timeline: true }),
   labelRevision: (id: string, rev: string, label: string) =>
     req<Revision>('PATCH', `/greetings/${id}/revisions/${rev}`, { label }),
 
@@ -763,6 +782,9 @@ export const api = {
   addLayer: (greetingId: string, l: LayerInput) => req<Greeting>('POST', `/greetings/${greetingId}/layers`, l),
   updateLayer: (id: string, l: LayerInput) => req<Greeting>('PATCH', `/layers/${id}`, l),
   deleteLayer: (id: string) => req<Greeting>('DELETE', `/layers/${id}`),
+  addSplit: (greetingId: string, at_ms: number) => req<Greeting>('POST', `/greetings/${greetingId}/splits`, { at_ms }),
+  moveSplit: (id: string, at_ms: number) => req<Greeting>('PATCH', `/splits/${id}`, { at_ms }),
+  deleteSplit: (id: string) => req<Greeting>('DELETE', `/splits/${id}`),
   insertClip: (greetingId: string, fileId: string, at: Anchor) => req<Greeting>('POST', `/greetings/${greetingId}/clips`, { file_id: fileId, at }),
   generateBlock: (id: string) => req<{ queued: number }>('POST', `/blocks/${id}/generate`),
   setCurrentTake: (blockId: string, takeId: string) => req<Greeting>('PUT', `/blocks/${blockId}/current`, { take_id: takeId }),
@@ -809,7 +831,7 @@ export const blockAudioUrl = (id: string, format: string, v?: string | null) =>
 export const formatShort: Record<string, string> = {
   wav8k: 'WAV 8k', ulaw: 'µ-law', alaw: 'A-law', wav16k: 'WAV 16k', wav: 'WAV 24k', mp3: 'MP3',
 }
-export type ExportSplit = 'none' | 'section' | 'block'
+export type ExportSplit = 'none' | 'part' | 'section' | 'block'
 
 export const greetingAudioUrl = (id: string, opts: { section?: number; format?: string; v?: string; split?: ExportSplit } = {}) => {
   const q = new URLSearchParams()

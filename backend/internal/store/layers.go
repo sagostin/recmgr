@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -32,19 +34,67 @@ type placedLayer struct {
 	TrimMs   int // file skipped, including any start before the greeting
 	LengthMs int
 	SourceMs int // the file's length
-	Envelope []audio.Point
+	Runs     []run
 	PCM      []byte
 }
 
-func (p placedLayer) mix() audio.Layer {
-	return audio.Layer{PCM: p.PCM, StartMs: p.StartMs, TrimStartMs: p.TrimMs, LengthMs: p.LengthMs, Loop: p.Loop,
-		Gain: audio.DbToGain(p.VolumeDb), FadeInMs: p.FadeInMs, FadeOutMs: p.FadeOutMs, Envelope: p.Envelope}
+// run is a stretch a layer plays without a split in it, with fades of its own
+// and ducking that only hears its own part. A layer no split crosses has one.
+type run struct {
+	StartMs, LengthMs int
+	Envelope          []audio.Point
+}
+
+// whole is the layer as if nothing split, faded or ducked it.
+func (p placedLayer) whole() audio.Layer {
+	return audio.Layer{PCM: p.PCM, StartMs: p.StartMs, TrimStartMs: p.TrimMs, LengthMs: p.LengthMs, Loop: p.Loop, Gain: audio.DbToGain(p.VolumeDb)}
+}
+
+func (p placedLayer) mix() []audio.Layer {
+	var out []audio.Layer
+	for _, r := range p.Runs {
+		l := p.whole()
+		l.StartMs, l.LengthMs, l.PhaseMs = r.StartMs, r.LengthMs, r.StartMs-p.StartMs
+		l.FadeInMs, l.FadeOutMs, l.Envelope = p.FadeInMs, p.FadeOutMs, r.Envelope
+		out = append(out, l)
+	}
+	return out
+}
+
+// gainAt is the layer's level at ms in the mix: its ducking and fades, 0–1.
+func (p placedLayer) gainAt(ms int) float64 {
+	for _, r := range p.Runs {
+		in := ms - r.StartMs
+		if in < 0 || in >= r.LengthMs {
+			continue
+		}
+		g := audio.GainAt(r.Envelope, float64(ms))
+		if p.FadeInMs > 0 && in < p.FadeInMs {
+			g *= float64(in) / float64(p.FadeInMs)
+		}
+		if rest := r.LengthMs - in; p.FadeOutMs > 0 && rest < p.FadeOutMs {
+			g *= float64(rest) / float64(p.FadeOutMs)
+		}
+		return g
+	}
+	return 0
+}
+
+// within keeps the parts of active that fall between from and to.
+func within(active []audio.Interval, from, to int) []audio.Interval {
+	var out []audio.Interval
+	for _, x := range active {
+		if x.Start, x.End = max(x.Start, from), min(x.End, to); x.End > x.Start {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // placeLayers works out where each layer plays in a greeting laid out as
-// spans (voice time, before the lead-in), and its ducking envelope. It returns
-// them with the mix's full length.
-func (s *Store) placeLayers(ctx context.Context, g *models.Greeting, layers []models.Layer, blocks []models.Block, spans []audio.Span) ([]placedLayer, int, error) {
+// spans (voice time, before the lead-in), and its ducking, cut at the splits.
+// It returns them with the mix's full length and where the splits cut it.
+func (s *Store) placeLayers(ctx context.Context, g *models.Greeting, layers []models.Layer, splits []models.Split, blocks []models.Block, spans []audio.Span) ([]placedLayer, int, []int, error) {
 	st := g.Settings.V
 	lead, tail := max(0, st.LeadInMs), max(0, st.TailMs)
 	voiceMs := 0
@@ -61,12 +111,12 @@ func (s *Store) placeLayers(ctx context.Context, g *models.Greeting, layers []mo
 	}
 	total := lead + voiceMs + tail
 	if len(layers) == 0 {
-		return nil, total, nil
+		return nil, total, cutPoints(splitTimes(splits, blocks, spans, lead), total), nil
 	}
 	names := map[string]string{}
 	var files []models.File
 	if err := s.db.WithContext(ctx).Omit("data").Where("greeting_id = ?", g.ID).Find(&files).Error; err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	for _, f := range files {
 		names[f.ID] = f.Name
@@ -76,7 +126,7 @@ func (s *Store) placeLayers(ctx context.Context, g *models.Greeting, layers []mo
 	for _, l := range layers {
 		pcm, err := s.filePCM(ctx, l.FileID)
 		if err != nil {
-			return nil, 0, err
+			return nil, 0, nil, err
 		}
 		p := placedLayer{Layer: l, Name: names[l.FileID], PCM: pcm, SourceMs: audio.DurationMs(pcm), TrimMs: max(0, l.TrimStartMs)}
 		p.StartMs = l.OffsetMs
@@ -103,6 +153,21 @@ func (s *Store) placeLayers(ctx context.Context, g *models.Greeting, layers []mo
 		p.LengthMs = max(0, p.LengthMs)
 		out = append(out, p)
 	}
+	for _, l := range out {
+		total = max(total, l.StartMs+l.LengthMs)
+	}
+	cuts := cutPoints(splitTimes(splits, blocks, spans, lead), total)
+	for i := range out {
+		l := &out[i]
+		end := l.StartMs + l.LengthMs
+		from := l.StartMs
+		for _, c := range append(slices.Clone(cuts), end) {
+			if c = min(c, end); c > from {
+				l.Runs = append(l.Runs, run{StartMs: from, LengthMs: c - from})
+				from = c
+			}
+		}
+	}
 	// Ducking: under the voice, and under the tracks above if asked.
 	for i := range out {
 		l := &out[i]
@@ -117,12 +182,24 @@ func (s *Store) placeLayers(ctx context.Context, g *models.Greeting, layers []mo
 				}
 			}
 		}
-		l.Envelope = audio.DuckEnvelope(active, audio.Duck{Db: l.DuckDb, AttackMs: l.AttackMs, ReleaseMs: l.ReleaseMs, HoldMs: duckHoldMs})
+		// Voice just past a split doesn't duck the part before it, nor the other way.
+		part := 0
+		for j := range l.Runs {
+			r := &l.Runs[j]
+			for part < len(cuts) && cuts[part] <= r.StartMs {
+				part++
+			}
+			from, to := 0, total
+			if part > 0 {
+				from = cuts[part-1]
+			}
+			if part < len(cuts) {
+				to = cuts[part]
+			}
+			r.Envelope = audio.DuckEnvelope(within(active, from, to), audio.Duck{Db: l.DuckDb, AttackMs: l.AttackMs, ReleaseMs: l.ReleaseMs, HoldMs: duckHoldMs})
+		}
 	}
-	for _, l := range out {
-		total = max(total, l.StartMs+l.LengthMs)
-	}
-	return out, total, nil
+	return out, total, cuts, nil
 }
 
 // mixGreeting adds the lead-in and tail around the assembled voice and mixes
@@ -135,7 +212,7 @@ func mixGreeting(st models.Settings, voice []byte, layers []placedLayer) []byte 
 	var mix []audio.Layer
 	for _, l := range layers {
 		if !l.Muted && l.LengthMs > 0 {
-			mix = append(mix, l.mix())
+			mix = append(mix, l.mix()...)
 		}
 	}
 	if len(mix) == 0 {
@@ -217,6 +294,18 @@ func (in LayerInput) apply(tx *gorm.DB, l *models.Layer) error {
 	return nil
 }
 
+// createLayer adds a track exactly as given. Create alone would replace a 0 or
+// false (no fade, full volume, no ducking) with the column's default.
+func createLayer(tx *gorm.DB, l *models.Layer) error {
+	want := *l
+	if err := tx.Create(l).Error; err != nil {
+		return err
+	}
+	want.CreatedAt, want.UpdatedAt = l.CreatedAt, l.UpdatedAt
+	*l = want
+	return tx.Model(&models.Layer{}).Where("id = ?", l.ID).Select("*").Updates(l).Error
+}
+
 // touch marks the greeting changed, so players fetch the new mix.
 func touch(tx *gorm.DB, greetingID, userID string) error {
 	return tx.Model(&models.Greeting{}).Where("id = ?", greetingID).Updates(map[string]any{"updated_at": time.Now(), "updated_by": userID}).Error
@@ -254,50 +343,78 @@ func (s *Store) AddLayer(ctx context.Context, greetingID string, in LayerInput, 
 		if err := in.apply(tx, &l); err != nil {
 			return err
 		}
-		if err := tx.Create(&l).Error; err != nil {
+		if err := createLayer(tx, &l); err != nil {
 			return err
 		}
-		return touch(tx, greetingID, userID)
+		if err := touch(tx, greetingID, userID); err != nil {
+			return err
+		}
+		return s.record(tx, &g, models.RevTimeline, "Added the "+shorten(f.Name, 40)+" track", nil, userID)
 	})
 	return &l, err
 }
 
 func (s *Store) UpdateLayer(ctx context.Context, id string, in LayerInput, userID string) (string, error) {
 	var l models.Layer
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	if err := s.db.WithContext(ctx).First(&l, "id = ?", id).Error; err != nil {
+		return "", notFound(err, "track")
+	}
+	return l.GreetingID, s.editTimeline(ctx, l.GreetingID, userID, func(tx *gorm.DB) (string, error) {
+		// Again, now that nobody else can be changing it.
 		if err := tx.First(&l, "id = ?", id).Error; err != nil {
-			return notFound(err, "track")
+			return "", notFound(err, "track")
 		}
+		before := l
 		if err := in.apply(tx, &l); err != nil {
-			return err
+			return "", err
 		}
-		if err := tx.Save(&l).Error; err != nil {
-			return err
-		}
-		return touch(tx, l.GreetingID, userID)
+		return "Changed the " + layerName(tx, l) + " track: " + layerChange(before, l), tx.Save(&l).Error
 	})
-	return l.GreetingID, err
 }
 
 func (s *Store) DeleteLayer(ctx context.Context, id, userID string) (string, error) {
 	var l models.Layer
-	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.First(&l, "id = ?", id).Error; err != nil {
-			return notFound(err, "track")
-		}
-		if err := tx.Delete(&l).Error; err != nil {
-			return err
-		}
-		return touch(tx, l.GreetingID, userID)
+	if err := s.db.WithContext(ctx).First(&l, "id = ?", id).Error; err != nil {
+		return "", notFound(err, "track")
+	}
+	return l.GreetingID, s.editTimeline(ctx, l.GreetingID, userID, func(tx *gorm.DB) (string, error) {
+		return "Removed the " + layerName(tx, l) + " track", tx.Delete(&l).Error
 	})
-	return l.GreetingID, err
 }
 
-// copyLayers gives a copied greeting the same tracks: files are matched by
-// name and blocks by position.
+func layerName(tx *gorm.DB, l models.Layer) string {
+	var f models.File
+	tx.Select("id", "name").First(&f, "id = ?", l.FileID)
+	return shorten(f.Name, 40)
+}
+
+// layerChange says what differs between two states of a track.
+func layerChange(a, b models.Layer) string {
+	var out []string
+	add := func(changed bool, what string) {
+		if changed {
+			out = append(out, what)
+		}
+	}
+	add(a.OffsetMs != b.OffsetMs || !sameJSON(a.AnchorBlockID, b.AnchorBlockID), "position")
+	add(a.TrimStartMs != b.TrimStartMs || a.LengthMs != b.LengthMs, "length")
+	add(a.Track != b.Track, "order")
+	add(a.VolumeDb != b.VolumeDb, "volume")
+	add(a.Duck != b.Duck || a.DuckDb != b.DuckDb || a.AttackMs != b.AttackMs || a.ReleaseMs != b.ReleaseMs || a.DuckUnder != b.DuckUnder, "ducking")
+	add(a.FadeInMs != b.FadeInMs || a.FadeOutMs != b.FadeOutMs, "fades")
+	add(a.Loop != b.Loop, "loop")
+	add(a.Muted != b.Muted, "mute")
+	if len(out) == 0 {
+		return "nothing"
+	}
+	return strings.Join(out, ", ")
+}
+
+// copyLayers gives a copied greeting the same tracks and splits: files are
+// matched by name and blocks by position.
 func copyLayers(tx *gorm.DB, fromID, toID string) error {
 	var layers []models.Layer
-	if err := tx.Where("greeting_id = ?", fromID).Find(&layers).Error; err != nil || len(layers) == 0 {
+	if err := tx.Where("greeting_id = ?", fromID).Find(&layers).Error; err != nil {
 		return err
 	}
 	var oldFiles, newFiles []models.File
@@ -333,11 +450,11 @@ func copyLayers(tx *gorm.DB, fromID, toID string) error {
 				l.AnchorBlockID = nil
 			}
 		}
-		if err := tx.Create(&l).Error; err != nil {
+		if err := createLayer(tx, &l); err != nil {
 			return err
 		}
 	}
-	return nil
+	return copySplits(tx, fromID, toID, blockMap)
 }
 
 // layerFileNames lists the kept files a greeting's tracks play.

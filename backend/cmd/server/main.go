@@ -32,6 +32,9 @@ func main() {
 	}
 
 	st := store.New(gdb, cfg)
+	if err := st.BackfillTimelines(ctx); err != nil {
+		log.Fatalf("backfill timelines: %v", err)
+	}
 	if err := st.SeedProviders(ctx, cfg); err != nil {
 		log.Fatalf("seed providers: %v", err)
 	}

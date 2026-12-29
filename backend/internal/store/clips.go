@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -195,6 +196,19 @@ func loadSections(tx *gorm.DB, g *models.Greeting) ([]blockSection, error) {
 	return secs, nil
 }
 
+// parsedSections is a script's sections as new blocks.
+func parsedSections(src string) []blockSection {
+	var secs []blockSection
+	for _, sec := range script.Parse(src) {
+		x := blockSection{Title: sec.Title}
+		for _, b := range sec.Blocks {
+			x.Blocks = append(x.Blocks, &models.Block{Kind: b.Kind, Text: b.Text, PauseMs: b.PauseMs, Provider: b.Provider, Voice: b.Voice, Speed: b.Speed, Style: b.Style})
+		}
+		secs = append(secs, x)
+	}
+	return secs
+}
+
 func scriptBlock(b *models.Block) script.Block {
 	return script.Block{Kind: b.Kind, Text: b.Text, PauseMs: b.PauseMs, Provider: b.Provider, Voice: b.Voice, Speed: b.Speed, Style: b.Style}
 }
@@ -234,45 +248,74 @@ func (s *Store) writeSections(tx *gorm.DB, g *models.Greeting, secs []blockSecti
 	if !same {
 		return changed, s.saveScript(tx, g, src, changed, userID)
 	}
+	return changed, s.storeSections(tx, g, secs, src, changed, userID)
+}
 
-	keep := []string{}
+// storeSections makes secs the greeting's blocks and src, which must parse to
+// them, its script. Blocks not in secs are dropped.
+func (s *Store) storeSections(tx *gorm.DB, g *models.Greeting, secs []blockSection, src string, changed bool, userID string) error {
+	keep := map[string]bool{}
+	for _, sec := range secs {
+		for _, b := range sec.Blocks {
+			keep[b.ID] = true
+		}
+	}
+	var drop []string
+	if err := tx.Model(&models.Block{}).Where("greeting_id = ?", g.ID).Pluck("id", &drop).Error; err != nil {
+		return err
+	}
+	drop = slices.DeleteFunc(drop, func(id string) bool { return keep[id] })
+	if err := dropBlocks(tx, g.ID, drop); err != nil {
+		return err
+	}
 	for si, sec := range secs {
 		for pi, b := range sec.Blocks {
 			b.GreetingID, b.SectionIndex, b.SectionTitle, b.Position = g.ID, si, sec.Title, pi
 			if b.ID == "" {
 				b.ID = uuid.NewString()
 				if err := tx.Create(b).Error; err != nil {
-					return false, err
+					return err
 				}
 			} else if err := tx.Model(&models.Block{}).Where("id = ?", b.ID).Updates(map[string]any{
 				"section_index": si, "section_title": sec.Title, "position": pi, "kind": b.Kind, "text": b.Text,
 				"pause_ms": b.PauseMs, "provider": b.Provider, "voice": b.Voice, "speed": b.Speed, "style": b.Style,
 				"trim_start_ms": b.TrimStartMs, "trim_end_ms": b.TrimEndMs,
 			}).Error; err != nil {
-				return false, err
+				return err
 			}
-			keep = append(keep, b.ID)
 		}
-	}
-	del := tx.Where("greeting_id = ?", g.ID)
-	if len(keep) > 0 {
-		del = del.Where("id NOT IN ?", keep)
-	}
-	if err := del.Delete(&models.Block{}).Error; err != nil {
-		return false, err
 	}
 	fields := map[string]any{"script": src, "updated_at": time.Now(), "updated_by": userID}
 	if changed {
 		fields["version"] = gorm.Expr("version + 1")
 	}
 	if err := tx.Model(&models.Greeting{}).Where("id = ?", g.ID).Updates(fields).Error; err != nil {
-		return false, err
+		return err
 	}
 	g.Script, g.UpdatedBy = src, &userID
 	if changed {
 		g.Version++
 	}
-	return changed, nil
+	return nil
+}
+
+// blockName is how the history refers to a block.
+func blockName(b *models.Block) string {
+	switch b.Kind {
+	case script.KindPause:
+		return "the " + script.FormatDuration(b.PauseMs) + " pause"
+	case script.KindClip:
+		return "the clip " + shorten(b.Text, 40)
+	}
+	return "“" + shorten(b.Text, 40) + "”"
+}
+
+func shorten(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return strings.TrimSpace(string(r[:n-1])) + "…"
 }
 
 // find locates a block in secs.
@@ -379,6 +422,6 @@ func (s *Store) InsertClip(ctx context.Context, greetingID, fileID string, at An
 		if err != nil || !changed {
 			return err
 		}
-		return s.record(tx, &g, models.RevEdit, "", nil, userID)
+		return s.record(tx, &g, models.RevTimeline, "Added the clip "+shorten(name, 40), nil, userID)
 	})
 }

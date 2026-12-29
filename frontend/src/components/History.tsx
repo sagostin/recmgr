@@ -1,10 +1,10 @@
 import { Fragment, useMemo, useState } from 'react'
-import type { Greeting, Provider, Revision } from '../api'
+import type { Greeting, Provider, Revision, TimelineState } from '../api'
 import { diffCounts, hunks, lineDiff, type Line, type Seg } from '../diff'
 import { Icon } from './ui'
 
 const kindIcon: Record<string, string> = {
-  created: 'plus', edit: 'edit', generate: 'wave', restore: 'restore', baseline: 'flag',
+  created: 'plus', edit: 'edit', timeline: 'tracks', generate: 'wave', restore: 'restore', baseline: 'flag',
 }
 
 export function revisionTitle(r: Revision): string {
@@ -12,6 +12,7 @@ export function revisionTitle(r: Revision): string {
     case 'created': return r.note || 'Created'
     case 'generate': return `Generated ${r.takes} recording${r.takes === 1 ? '' : 's'}`
     case 'restore': return r.note || 'Restored'
+    case 'timeline': return r.note || 'Edited the timeline'
     case 'baseline': return 'History starts'
     default: return 'Edited'
   }
@@ -29,10 +30,10 @@ function dayLabel(iso: string): string {
   return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long', year: d.getFullYear() === today.getFullYear() ? undefined : 'numeric' })
 }
 
-type Filter = 'all' | 'named' | 'generate'
+type Filter = 'all' | 'named' | 'generate' | 'timeline'
 type Compare = 'previous' | 'current'
 
-export function HistoryView({ g, revisions, draft, providers, selected, compare, canEdit, onSelect, onCompare, onRestore, onLabel }: {
+export function HistoryView({ g, revisions, draft, providers, selected, compare, canEdit, onSelect, onCompare, onRestore, onRestoreTimeline, onLabel }: {
   g: Greeting
   revisions: Revision[] | null
   draft: string // the script in the editor right now
@@ -43,13 +44,14 @@ export function HistoryView({ g, revisions, draft, providers, selected, compare,
   onSelect: (id: string) => void
   onCompare: (c: Compare) => void
   onRestore: (r: Revision) => void
+  onRestoreTimeline: (r: Revision) => void
   onLabel: (r: Revision, label: string) => void
 }) {
   const [filter, setFilter] = useState<Filter>('all')
   if (!revisions) return <div className="history-empty muted">Loading history…</div>
   if (!revisions.length) return <div className="history-empty muted">No history yet.</div>
 
-  const shown = revisions.filter((r) => filter === 'all' || (filter === 'named' ? r.label : r.kind === 'generate'))
+  const shown = revisions.filter((r) => filter === 'all' || (filter === 'named' ? r.label : r.kind === filter))
   const idx = Math.max(0, revisions.findIndex((r) => r.id === selected))
   const rev = revisions[idx]
   const prev = revisions[idx + 1] as Revision | undefined
@@ -59,11 +61,11 @@ export function HistoryView({ g, revisions, draft, providers, selected, compare,
     <div className="history">
       <aside className="history-list" aria-label="Versions">
         <div className="history-filter segmented" role="radiogroup" aria-label="Show">
-          {([['all', 'All'], ['named', 'Named'], ['generate', 'Recordings']] as [Filter, string][]).map(([k, l]) => (
+          {([['all', 'All'], ['named', 'Named'], ['generate', 'Recordings'], ['timeline', 'Timeline']] as [Filter, string][]).map(([k, l]) => (
             <button key={k} role="radio" aria-checked={filter === k} className={filter === k ? 'is-on' : ''} onClick={() => setFilter(k)}>{l}</button>
           ))}
         </div>
-        {!shown.length && <p className="muted small history-none">{filter === 'named' ? 'No named versions yet. Open a version and name it, e.g. "Sent to client".' : 'Nothing generated yet.'}</p>}
+        {!shown.length && <p className="muted small history-none">{filter === 'named' ? 'No named versions yet. Open a version and name it, e.g. "Sent to client".' : filter === 'timeline' ? 'No timeline edits yet. Cuts, moves, tracks and splits show up here.' : 'Nothing generated yet.'}</p>}
         <ol>
           {shown.map((r) => {
             const day = dayLabel(r.created_at)
@@ -99,12 +101,12 @@ export function HistoryView({ g, revisions, draft, providers, selected, compare,
         </ol>
       </aside>
       <RevisionDetail key={rev.id} g={g} rev={rev} prev={prev} latest={revisions[0]} draft={draft} providers={providers}
-        compare={compare} canEdit={canEdit} onCompare={onCompare} onRestore={onRestore} onLabel={onLabel} />
+        compare={compare} canEdit={canEdit} onCompare={onCompare} onRestore={onRestore} onRestoreTimeline={onRestoreTimeline} onLabel={onLabel} />
     </div>
   )
 }
 
-function RevisionDetail({ g, rev, prev, latest, draft, providers, compare, canEdit, onCompare, onRestore, onLabel }: {
+function RevisionDetail({ g, rev, prev, latest, draft, providers, compare, canEdit, onCompare, onRestore, onRestoreTimeline, onLabel }: {
   g: Greeting
   rev: Revision
   prev?: Revision
@@ -115,6 +117,7 @@ function RevisionDetail({ g, rev, prev, latest, draft, providers, compare, canEd
   canEdit: boolean
   onCompare: (c: Compare) => void
   onRestore: (r: Revision) => void
+  onRestoreTimeline: (r: Revision) => void
   onLabel: (r: Revision, label: string) => void
 }) {
   const [copied, setCopied] = useState(false)
@@ -156,8 +159,13 @@ function RevisionDetail({ g, rev, prev, latest, draft, providers, compare, canEd
             setCopied(true); setTimeout(() => setCopied(false), 1500)
           }}><Icon name={copied ? 'check' : 'copy'} /> {copied ? 'Copied' : 'Copy script'}</button>
           {canEdit && (
-            <button className="btn btn-sm btn-primary" disabled={isCurrent} title={isCurrent ? 'The editor already has this script' : undefined}
-              onClick={() => onRestore(rev)}><Icon name="restore" /> Restore this script</button>
+            <button className={rev.timeline ? 'btn btn-sm' : 'btn btn-sm btn-primary'} disabled={isCurrent} title={isCurrent ? 'The editor already has this script' : undefined}
+              onClick={() => onRestore(rev)}><Icon name="restore" /> Restore {rev.timeline ? 'script only' : 'this script'}</button>
+          )}
+          {canEdit && rev.timeline && (
+            <button className="btn btn-sm btn-primary" disabled={rev.id === latest.id && isCurrent}
+              title={rev.id === latest.id && isCurrent ? 'This is the timeline now' : 'The script with its recordings, cuts, tracks and splits'}
+              onClick={() => onRestoreTimeline(rev)}><Icon name="restore" /> Restore timeline</button>
           )}
         </div>
       </header>
@@ -209,7 +217,7 @@ function RevisionDetail({ g, rev, prev, latest, draft, providers, compare, canEd
 
 type Change = { what: string; from: string; to: string }
 
-function settingChanges(a: Revision, b: Pick<Revision, 'name' | 'provider' | 'voice' | 'settings' | 'variables' | 'tags'>, providers: Provider[]): Change[] {
+function settingChanges(a: Revision, b: Pick<Revision, 'timeline' | 'name' | 'provider' | 'voice' | 'settings' | 'variables' | 'tags'>, providers: Provider[]): Change[] {
   const out: Change[] = []
   const add = (what: string, from: unknown, to: unknown) => {
     const f = String(from ?? ''), t = String(to ?? '')
@@ -224,12 +232,33 @@ function settingChanges(a: Revision, b: Pick<Revision, 'name' | 'provider' | 'vo
   add('Model', sa.model, sb.model)
   add('Delivery', sa.instructions, sb.instructions)
   add('Gap', `${sa.gap_ms ?? 0} ms`, `${sb.gap_ms ?? 0} ms`)
+  add('Before the voice', `${sa.lead_in_ms ?? 0} ms`, `${sb.lead_in_ms ?? 0} ms`)
+  add('After the voice', `${sa.tail_ms ?? 0} ms`, `${sb.tail_ms ?? 0} ms`)
   add('Trim silence', sa.trim_silence ? 'on' : 'off', sb.trim_silence ? 'on' : 'off')
   add('Normalise', sa.normalize ? 'on' : 'off', sb.normalize ? 'on' : 'off')
   const va = a.variables ?? {}, vb = b.variables ?? {}
   for (const k of Array.from(new Set([...Object.keys(va), ...Object.keys(vb)])).sort()) add(`{{${k}}}`, va[k], vb[k])
   add('Tags', (a.tags ?? []).join(', '), (b.tags ?? []).join(', '))
+  if (a.timeline && b.timeline) {
+    const ta = a.timeline, tb = b.timeline
+    const cuts = (t: TimelineState) => { const n = t.blocks.filter((x) => x.trim_start_ms || x.trim_end_ms).length; return n ? `${n} block${n === 1 ? '' : 's'}` : '' }
+    add('Cut', cuts(ta), cuts(tb))
+    add('File splits', ta.splits.length || '', tb.splits.length || '')
+    const tracks = (t: TimelineState) => new Map(t.layers.map((l) => [l.id, l]))
+    const la = tracks(ta), lb = tracks(tb)
+    for (const id of new Set([...la.keys(), ...lb.keys()])) {
+      const x = la.get(id), y = lb.get(id)
+      add(`Track ${(y ?? x)!.track + 1}`, x && trackSummary(x), y && trackSummary(y))
+    }
+  }
   return out
+}
+
+function trackSummary(l: TimelineState['layers'][number]): string {
+  return [
+    l.name, `${l.volume_db} dB`, l.duck ? `ducks ${l.duck_db} dB` : 'no ducking', `fades ${l.fade_in_ms}/${l.fade_out_ms} ms`,
+    l.loop && 'loops', l.muted && 'muted',
+  ].filter(Boolean).join(', ')
 }
 
 export function DiffView({ diff, expanded }: { diff: Line[]; expanded?: boolean }) {
